@@ -75,6 +75,7 @@ fun FolderPickerDialog(
                         Spacer(modifier = Modifier.width(8.dp))
                         Text("All image folders", fontWeight = FontWeight.Medium)
                     }
+                    if (buckets.isNotEmpty() && selectedBucketIds.isEmpty()) NothingTickedNote("images")
                     HorizontalDivider()
                 }
 
@@ -156,6 +157,7 @@ fun FolderPickerDialog(
                             Spacer(modifier = Modifier.width(8.dp))
                             Text("All video folders", fontWeight = FontWeight.Medium)
                         }
+                        if (videoBuckets.isNotEmpty() && selectedVideoBucketIds.isEmpty()) NothingTickedNote("videos")
                         HorizontalDivider()
                     }
 
@@ -188,6 +190,16 @@ fun FolderPickerDialog(
             Spacer(modifier = Modifier.height(16.dp))
         }
     }
+}
+
+@Composable
+private fun NothingTickedNote(kind: String) {
+    Text(
+        "No folders ticked: $kind will be removed from search",
+        fontSize = 12.sp,
+        color = MaterialTheme.colorScheme.error,
+        modifier = Modifier.padding(start = 12.dp, bottom = 12.dp)
+    )
 }
 
 /**

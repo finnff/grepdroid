@@ -96,32 +96,21 @@ class MediaStoreScanner(private val context: Context) {
             .sortedByDescending { it.imageCount }
     }
 
-    fun scanImages(bucketIds: Set<Long>? = null): Flow<List<ImageItem>> = flow {
+    /** Every image in the folders of [folders], newest first. */
+    fun scanImages(folders: FolderSelection): Flow<List<ImageItem>> = flow {
         val images = mutableListOf<ImageItem>()
 
         val projection = arrayOf(
             MediaStore.Images.Media._ID,
+            MediaStore.Images.Media.BUCKET_ID,
             MediaStore.Images.Media.DISPLAY_NAME,
             MediaStore.Images.Media.DATE_MODIFIED
         )
 
-        val vis = visibilitySelection()
-        val selection = if (bucketIds != null && bucketIds.isNotEmpty()) {
-            val placeholders = bucketIds.joinToString(",") { "?" }
-            buildString {
-                append("${MediaStore.Images.Media.BUCKET_ID} IN ($placeholders)")
-                if (vis.isNotEmpty()) append(" AND $vis")
-            }
-        } else {
-            buildString {
-                append("${MediaStore.Images.Media.BUCKET_ID} IS NOT NULL")
-                if (vis.isNotEmpty()) append(" AND $vis")
-            }
-        }
-        val selectionArgs = if (bucketIds != null && bucketIds.isNotEmpty()) {
-            bucketIds.map { it.toString() }.toTypedArray()
-        } else {
-            null
+        val selection = buildString {
+            append("${MediaStore.Images.Media.BUCKET_ID} IS NOT NULL")
+            val vis = visibilitySelection()
+            if (vis.isNotEmpty()) append(" AND $vis")
         }
 
         val sortOrder = "${MediaStore.Images.Media.DATE_MODIFIED} DESC"
@@ -130,14 +119,16 @@ class MediaStoreScanner(private val context: Context) {
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
             projection,
             selection,
-            selectionArgs,
+            null,
             sortOrder
         ).orThrow().use { cursor ->
             val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+            val bucketColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.BUCKET_ID)
             val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
             val dateColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
 
             while (cursor.moveToNext()) {
+                if (cursor.getLong(bucketColumn) !in folders) continue
                 val id = cursor.getLong(idColumn)
                 val name = cursor.getString(nameColumn) ?: "Unknown"
                 val dateModified = cursor.getLong(dateColumn)
@@ -214,34 +205,22 @@ class MediaStoreScanner(private val context: Context) {
             .sortedByDescending { it.videoCount }
     }
 
-    fun scanVideos(bucketIds: Set<Long>? = null): Flow<List<VideoItem>> = flow {
+    /** Every video in the folders of [folders], newest first. */
+    fun scanVideos(folders: FolderSelection): Flow<List<VideoItem>> = flow {
         val videos = mutableListOf<VideoItem>()
 
         val projection = arrayOf(
             MediaStore.Video.Media._ID,
+            MediaStore.Video.Media.BUCKET_ID,
             MediaStore.Video.Media.DISPLAY_NAME,
             MediaStore.Video.Media.DATE_MODIFIED,
             MediaStore.Video.Media.DURATION
         )
 
-        val vis = visibilitySelection()
-        val selection = if (bucketIds != null && bucketIds.isNotEmpty()) {
-            val placeholders = bucketIds.joinToString(",") { "?" }
-            buildString {
-                append("${MediaStore.Video.Media.BUCKET_ID} IN ($placeholders)")
-                if (vis.isNotEmpty()) append(" AND $vis")
-            }
-        } else {
-            buildString {
-                append("${MediaStore.Video.Media.BUCKET_ID} IS NOT NULL")
-                if (vis.isNotEmpty()) append(" AND $vis")
-            }
-        }
-
-        val selectionArgs = if (bucketIds != null && bucketIds.isNotEmpty()) {
-            bucketIds.map { it.toString() }.toTypedArray()
-        } else {
-            null
+        val selection = buildString {
+            append("${MediaStore.Video.Media.BUCKET_ID} IS NOT NULL")
+            val vis = visibilitySelection()
+            if (vis.isNotEmpty()) append(" AND $vis")
         }
 
         val sortOrder = "${MediaStore.Video.Media.DATE_MODIFIED} DESC"
@@ -250,15 +229,17 @@ class MediaStoreScanner(private val context: Context) {
             MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
             projection,
             selection,
-            selectionArgs,
+            null,
             sortOrder
         ).orThrow().use { cursor ->
             val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+            val bucketColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.BUCKET_ID)
             val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
             val dateColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_MODIFIED)
             val durationColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
 
             while (cursor.moveToNext()) {
+                if (cursor.getLong(bucketColumn) !in folders) continue
                 val id = cursor.getLong(idColumn)
                 val name = cursor.getString(nameColumn) ?: "Unknown"
                 val dateModified = cursor.getLong(dateColumn)

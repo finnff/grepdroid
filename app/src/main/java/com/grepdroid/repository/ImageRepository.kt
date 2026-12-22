@@ -1,5 +1,6 @@
 package com.grepdroid.repository
 
+import com.grepdroid.data.FolderSelection
 import com.grepdroid.data.FtsQuery
 import com.grepdroid.data.FuzzyQuery
 import com.grepdroid.data.MediaStoreScanner
@@ -29,6 +30,7 @@ import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 data class ScanProgress(
@@ -57,6 +59,22 @@ class ImageRepository(
     private var scanJob: Job? = null
     private var regenJob: Job? = null
     private val scope = CoroutineScope(dispatcher)
+
+    private val scanLock = Any()
+    private var scanRunning = false
+
+    /** Set when files may have changed during a scan, so it should look again. */
+    @Volatile
+    private var changesPending = false
+
+    @Volatile
+    private var stoppedByUser = false
+
+    /**
+     * Address and date of files that couldn't be read. They're tried again when the app
+     * restarts, on a manual scan or when they change, not every time the app is opened.
+     */
+    private val unreadable = ConcurrentHashMap.newKeySet<Pair<String, Long>>()
 
     private val _scanProgress = MutableStateFlow(ScanProgress())
     val scanProgress: StateFlow<ScanProgress> = _scanProgress.asStateFlow()
@@ -103,17 +121,42 @@ class ImageRepository(
     fun getAvailableVideoBuckets(): List<MediaStoreScanner.VideoBucket> =
         mediaStoreScanner.getAvailableVideoBuckets()
 
-    fun getSelectedBucketIds(): Set<Long> = userPreferences?.selectedBucketIds ?: emptySet()
-
-    fun setSelectedBuckets(ids: Set<Long>) {
-        userPreferences?.selectedBucketIds = ids
+    /** Null when the choice made in an older version can't be converted right now. */
+    fun getImageFolders(): FolderSelection? {
+        val prefs = userPreferences ?: return FolderSelection()
+        prefs.imageFolders?.let { return it }
+        val available = getAvailableBuckets().map { it.bucketId }.toSet()
+        return convertOldSelection(prefs.oldSelectedBucketIds, available)?.also {
+            if (mediaStoreScanner.canSeeAllImages()) prefs.imageFolders = it
+        }
     }
 
-    fun getSelectedVideoBucketIds(): Set<Long> =
-        userPreferences?.selectedVideoBucketIds ?: emptySet()
+    fun setImageFolders(folders: FolderSelection) {
+        userPreferences?.imageFolders = folders
+    }
 
-    fun setSelectedVideoBuckets(ids: Set<Long>) {
-        userPreferences?.selectedVideoBucketIds = ids
+    /** See [getImageFolders]. */
+    fun getVideoFolders(): FolderSelection? {
+        val prefs = userPreferences ?: return FolderSelection()
+        prefs.videoFolders?.let { return it }
+        val available = getAvailableVideoBuckets().map { it.bucketId }.toSet()
+        return convertOldSelection(prefs.oldSelectedVideoBucketIds, available)?.also {
+            if (mediaStoreScanner.canSeeAllVideos()) prefs.videoFolders = it
+        }
+    }
+
+    fun setVideoFolders(folders: FolderSelection) {
+        userPreferences?.videoFolders = folders
+    }
+
+    /**
+     * Every folder that's there now but wasn't ticked counts as unticked. Only stored once
+     * the app can see all folders, or the hidden ones would later be taken for new.
+     */
+    private fun convertOldSelection(ticked: Set<Long>, available: Set<Long>): FolderSelection? = when {
+        ticked.isEmpty() -> FolderSelection()
+        available.isEmpty() -> null
+        else -> FolderSelection(unticked = available - ticked)
     }
 
     fun getIndexVideos(): Boolean = userPreferences?.indexVideos ?: false
@@ -122,7 +165,33 @@ class ImageRepository(
         userPreferences?.indexVideos = value
     }
 
+    /**
+     * Looks for new, changed and deleted files, and only shows progress when there's
+     * something to do. During a scan it makes that scan look again soon instead.
+     */
+    fun checkForChanges() {
+        if (stoppedByUser || regenJob?.isActive == true) return
+        synchronized(scanLock) {
+            if (scanRunning) {
+                changesPending = true
+                return
+            }
+        }
+        launchScan(showAtOnce = false)
+    }
+
+    /** Lets [checkForChanges] scan again after [cancelScan]; for when the app is opened anew. */
+    fun allowAutomaticScans() {
+        stoppedByUser = false
+    }
+
     fun startScan() {
+        stoppedByUser = false
+        unreadable.clear()
+        launchScan(showAtOnce = true)
+    }
+
+    private fun launchScan(showAtOnce: Boolean) {
         // Capture any in-flight scan so the new one waits for it to actually
         // stop before starting. Without cancelAndJoin, a cancel()+start()
         // sequence (e.g. confirming a new folder selection) could let two
@@ -131,17 +200,28 @@ class ImageRepository(
         scanJob = scope.launch {
             prior?.cancelAndJoin()
             regenJob?.cancelAndJoin()
-            _isScanning.value = true
-            _scanProgress.value = ScanProgress()
+            synchronized(scanLock) {
+                scanRunning = true
+                changesPending = false
+            }
+            if (showAtOnce) showProgress(ScanProgress())
             try {
-                scanImages()
-                if (userPreferences?.indexVideos == true && videoDao != null && videoProcessor != null) {
-                    scanVideos()
-                    if (userPreferences.transcribeSpeech) transcribeVideos()
-                }
-                // Last, because it can take hours and new files shouldn't have to wait for it.
-                rereadImages()
-                if (userPreferences?.indexVideos == true) rereadVideos()
+                do {
+                    scanImages()
+                    if (userPreferences?.indexVideos == true && videoDao != null && videoProcessor != null) {
+                        scanVideos()
+                        if (userPreferences.transcribeSpeech) transcribeVideos()
+                    }
+                    // Last, because it can take hours and new files shouldn't have to wait for it.
+                    rereadImages()
+                    if (userPreferences?.indexVideos == true) rereadVideos()
+                    val again = synchronized(scanLock) {
+                        changesPending.also {
+                            changesPending = false
+                            scanRunning = it
+                        }
+                    }
+                } while (again)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -149,21 +229,27 @@ class ImageRepository(
                 // next scan picks up the rest.
                 e.printStackTrace()
             } finally {
+                synchronized(scanLock) { scanRunning = false }
                 _isScanning.value = false
             }
         }
     }
 
+    private fun showProgress(progress: ScanProgress) {
+        _scanProgress.value = progress
+        _isScanning.value = true
+    }
+
     private suspend fun scanImages() {
-        val bucketIds = userPreferences?.selectedBucketIds?.takeIf { it.isNotEmpty() }
+        val folders = getImageFolders() ?: return
         val canSeeAll = mediaStoreScanner.canSeeAllImages()
-        val allImages = mediaStoreScanner.scanImages(bucketIds).first()
+        val allImages = mediaStoreScanner.scanImages(folders).first()
         val trackedImages = dao.getAllTracked().first()
         val trackedIds = trackedImages.associate { it.mediaStoreId to it.dateModified }
 
         val toScan = allImages.filter { image ->
             val existingDate = trackedIds[image.mediaStoreId]
-            existingDate == null || existingDate != image.dateModified
+            existingDate != image.dateModified && (image.contentUri to image.dateModified) !in unreadable
         }
 
         val currentIds = allImages.map { it.mediaStoreId }.toSet()
@@ -176,22 +262,22 @@ class ImageRepository(
         }
 
         val totalImages = toScan.size
-        if (totalImages == 0) {
-            _scanProgress.value = ScanProgress(0, 0)
-            return
-        }
+        if (totalImages == 0) return
 
         val processed = AtomicInteger(0)
         val scanStartTime = System.currentTimeMillis()
 
-        _scanProgress.value = ScanProgress(0, totalImages)
+        showProgress(ScanProgress(0, totalImages))
 
         coroutineScope {
             for (image in toScan) {
                 launch {
                     scanSemaphore.withPermit {
-                        // An image that couldn't be read isn't stored, so the next scan retries it.
-                        ocrProcessor.extractTextFromUri(image.contentUri)?.let { text ->
+                        val text = ocrProcessor.extractTextFromUri(image.contentUri)
+                        if (text == null) {
+                            // Not stored, so it's tried again later.
+                            unreadable += image.contentUri to image.dateModified
+                        } else {
                             dao.upsert(
                                 com.grepdroid.data.db.ScannedImage(
                                     mediaStoreId = image.mediaStoreId,
@@ -227,15 +313,15 @@ class ImageRepository(
         val processor = videoProcessor ?: return
         val dao = videoDao ?: return
 
-        val bucketIds = userPreferences?.selectedVideoBucketIds?.takeIf { it.isNotEmpty() }
+        val folders = getVideoFolders() ?: return
         val canSeeAll = mediaStoreScanner.canSeeAllVideos()
-        val allVideos = mediaStoreScanner.scanVideos(bucketIds).first()
+        val allVideos = mediaStoreScanner.scanVideos(folders).first()
         val trackedVideos = dao.getAllTracked().first()
         val trackedIds = trackedVideos.associate { it.mediaStoreId to it.dateModified }
 
         val toScan = allVideos.filter { video ->
             val existingDate = trackedIds[video.mediaStoreId]
-            existingDate == null || existingDate != video.dateModified
+            existingDate != video.dateModified && (video.contentUri to video.dateModified) !in unreadable
         }
 
         val currentIds = allVideos.map { it.mediaStoreId }.toSet()
@@ -255,13 +341,14 @@ class ImageRepository(
         val processed = AtomicInteger(0)
         val scanStartTime = System.currentTimeMillis()
 
-        _scanProgress.value = ScanProgress(0, totalVideos)
+        showProgress(ScanProgress(0, totalVideos))
 
         coroutineScope {
             for (video in toScan) {
                 launch {
                     videoScanSemaphore.withPermit {
                         val result = processor.process(video.contentUri, video.mediaStoreId)
+                        if (result?.textWasRead != true) unreadable += video.contentUri to video.dateModified
                         if (result != null) {
                             dao.upsert(
                                 ScannedVideo(
@@ -302,9 +389,11 @@ class ImageRepository(
     /** Reads images again that were indexed by an older version of the text recognition. */
     private suspend fun rereadImages() =
         reread(dao.getOutdated(OCR_VERSION), scanSemaphore, "Improving image text") { image ->
-            ocrProcessor.extractTextFromUri(image.contentUri)?.let {
-                dao.updateText(image.mediaStoreId, image.dateModified, it, System.currentTimeMillis(), OCR_VERSION)
+            val text = ocrProcessor.extractTextFromUri(image.contentUri)
+            if (text != null) {
+                dao.updateText(image.mediaStoreId, image.dateModified, text, System.currentTimeMillis(), OCR_VERSION)
             }
+            text != null
         }
 
     /** See [rereadImages]. */
@@ -312,35 +401,43 @@ class ImageRepository(
         val processor = videoProcessor ?: return
         val dao = videoDao ?: return
         reread(dao.getOutdated(OCR_VERSION), videoScanSemaphore, "Improving video text") { video ->
-            processor.process(video.contentUri, video.mediaStoreId)?.takeIf { it.textWasRead }?.let {
+            val result = processor.process(video.contentUri, video.mediaStoreId)?.takeIf { it.textWasRead }
+            if (result != null) {
                 dao.updateText(
-                    video.mediaStoreId, video.dateModified, it.concatenatedText, it.framesJson,
+                    video.mediaStoreId, video.dateModified, result.concatenatedText, result.framesJson,
                     System.currentTimeMillis(), OCR_VERSION
                 )
             }
+            result != null
         }
     }
 
-    /** What's done is stored right away, so a stopped pass continues where it was. Pauses while the phone is hot. */
+    /**
+     * What's done is stored right away, so a stopped pass continues where it was. Stops early
+     * when there may be new files, and pauses while the phone is hot. [read] returns whether
+     * the item could be read.
+     */
     private suspend fun reread(
-        items: List<OutdatedItem>,
+        outdated: List<OutdatedItem>,
         semaphore: Semaphore,
         label: String,
-        read: suspend (OutdatedItem) -> Unit
+        read: suspend (OutdatedItem) -> Boolean
     ) {
+        val items = outdated.filter { (it.contentUri to it.dateModified) !in unreadable }
         if (items.isEmpty()) return
         val processed = AtomicInteger(0)
         val startTime = System.currentTimeMillis()
-        _scanProgress.value = ScanProgress(0, items.size, label = label)
+        showProgress(ScanProgress(0, items.size, label = label))
         coroutineScope {
             for (item in items) {
                 launch {
                     semaphore.withPermit {
-                        while (speechEngine?.isOverheating() == true) {
+                        while (speechEngine?.isOverheating() == true && !changesPending) {
                             _scanProgress.update { it.copy(label = "Phone is hot, pausing") }
                             delay(15_000)
                         }
-                        read(item)
+                        if (changesPending) return@withPermit
+                        if (!read(item)) unreadable += item.contentUri to item.dateModified
                         val count = processed.incrementAndGet()
                         val elapsedMs = System.currentTimeMillis() - startTime
                         val eta = if (count >= 3) (elapsedMs.toDouble() / count * (items.size - count) / 1000).toLong() else null
@@ -368,16 +465,17 @@ class ImageRepository(
         val label = "Transcribing speech"
         val startTime = System.currentTimeMillis()
         var pausedMs = 0L
-        _scanProgress.value = ScanProgress(0, todo.size, label = label)
+        showProgress(ScanProgress(0, todo.size, label = label))
         var transcriber: SpeechTranscriber? = null
         try {
             for ((index, video) in todo.withIndex()) {
                 // Deleted mid-batch: stop, leaving the rest untouched for after a re-download.
                 if (!engine.model.isReady) return
+                if (changesPending) return
                 if (engine.isOverheating()) {
                     val pauseStart = System.currentTimeMillis()
                     _scanProgress.value = _scanProgress.value.copy(label = "Phone is hot, pausing transcription")
-                    while (engine.isOverheating()) delay(15_000)
+                    while (engine.isOverheating() && !changesPending) delay(15_000)
                     pausedMs += System.currentTimeMillis() - pauseStart
                     _scanProgress.value = _scanProgress.value.copy(label = label)
                 }
@@ -477,6 +575,7 @@ class ImageRepository(
     }
 
     fun cancelScan() {
+        stoppedByUser = true
         scanJob?.cancel()
         regenJob?.cancel()
         _isScanning.value = false

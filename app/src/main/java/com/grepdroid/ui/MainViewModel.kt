@@ -2,6 +2,7 @@ package com.grepdroid.ui
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.grepdroid.data.FolderSelection
 import com.grepdroid.data.MediaStoreScanner
 import com.grepdroid.data.SpeechModel
 import com.grepdroid.data.UserPreferences
@@ -271,16 +272,14 @@ class MainViewModel(
             val imageBuckets = withContext(ioDispatcher) { repository.getAvailableBuckets() }
             val videoBuckets = withContext(ioDispatcher) { repository.getAvailableVideoBuckets() }
 
-            val storedImageIds = repository.getSelectedBucketIds()
-            val allImageIds = imageBuckets.map { it.bucketId }.toSet()
-            val uiSelectedImages = if (storedImageIds.isEmpty()) allImageIds else storedImageIds
+            val imageFolders = withContext(ioDispatcher) { repository.getImageFolders() } ?: FolderSelection()
+            val uiSelectedImages = imageBuckets.map { it.bucketId }.filter { it in imageFolders }.toSet()
             val totalImagesInSel = imageBuckets
                 .filter { it.bucketId in uiSelectedImages }
                 .sumOf { it.imageCount }
 
-            val storedVideoIds = repository.getSelectedVideoBucketIds()
-            val allVideoIds = videoBuckets.map { it.bucketId }.toSet()
-            val uiSelectedVideos = if (storedVideoIds.isEmpty()) allVideoIds else storedVideoIds
+            val videoFolders = withContext(ioDispatcher) { repository.getVideoFolders() } ?: FolderSelection()
+            val uiSelectedVideos = videoBuckets.map { it.bucketId }.filter { it in videoFolders }.toSet()
             val totalVideosInSel = videoBuckets
                 .filter { it.bucketId in uiSelectedVideos }
                 .sumOf { it.videoCount }
@@ -364,15 +363,7 @@ class MainViewModel(
         val selectedImages = state.selectedBucketIds
         val allImageBucketIds = state.availableBuckets.map { it.bucketId }.toSet()
 
-        if (selectedImages.isEmpty()) {
-            repository.setSelectedBuckets(emptySet())
-            _uiState.update { it.copy(showFolderPicker = false) }
-            repository.cancelScan()
-            return
-        }
-
-        val imagesToStore = if (selectedImages == allImageBucketIds) emptySet() else selectedImages
-        repository.setSelectedBuckets(imagesToStore)
+        repository.getImageFolders()?.let { repository.setImageFolders(it.update(allImageBucketIds, selectedImages)) }
         val totalImagesInSel = state.availableBuckets
             .filter { it.bucketId in selectedImages }
             .sumOf { it.imageCount }
@@ -382,8 +373,7 @@ class MainViewModel(
         userPreferences?.transcribeSpeech = state.transcribeSpeech
         val selectedVideos = state.selectedVideoBucketIds
         val allVideoBucketIds = state.availableVideoBuckets.map { it.bucketId }.toSet()
-        val videosToStore = if (selectedVideos == allVideoBucketIds) emptySet() else selectedVideos
-        repository.setSelectedVideoBuckets(videosToStore)
+        repository.getVideoFolders()?.let { repository.setVideoFolders(it.update(allVideoBucketIds, selectedVideos)) }
         val totalVideosInSel = state.availableVideoBuckets
             .filter { it.bucketId in selectedVideos }
             .sumOf { it.videoCount }
@@ -398,13 +388,11 @@ class MainViewModel(
     }
 
     fun dismissFolderPicker() {
-        val storedImages = repository.getSelectedBucketIds()
-        val allImageBucketIds = _uiState.value.availableBuckets.map { it.bucketId }.toSet()
-        val restoredImages = if (storedImages.isEmpty()) allImageBucketIds else storedImages
+        val imageFolders = repository.getImageFolders() ?: FolderSelection()
+        val restoredImages = _uiState.value.availableBuckets.map { it.bucketId }.filter { it in imageFolders }.toSet()
 
-        val storedVideos = repository.getSelectedVideoBucketIds()
-        val allVideoBucketIds = _uiState.value.availableVideoBuckets.map { it.bucketId }.toSet()
-        val restoredVideos = if (storedVideos.isEmpty()) allVideoBucketIds else storedVideos
+        val videoFolders = repository.getVideoFolders() ?: FolderSelection()
+        val restoredVideos = _uiState.value.availableVideoBuckets.map { it.bucketId }.filter { it in videoFolders }.toSet()
 
         _uiState.update { it.copy(
             showFolderPicker = false,

@@ -1,9 +1,11 @@
 package com.grepdroid.ui
 
+import com.grepdroid.data.FolderSelection
 import com.grepdroid.data.MediaStoreScanner
 import com.grepdroid.data.UserPreferences
 import com.grepdroid.data.OcrProcessor
 import com.grepdroid.data.db.ImageDao
+import com.grepdroid.data.db.TrackedImage
 import com.grepdroid.repository.ImageRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -22,7 +24,6 @@ import org.mockito.kotlin.any
 import org.mockito.kotlin.anyOrNull
 import org.mockito.kotlin.atLeast
 import org.mockito.kotlin.doAnswer
-import org.mockito.kotlin.isNull
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.verify
@@ -64,13 +65,19 @@ class MainViewModelFolderSelectionTest {
         Dispatchers.resetMain()
     }
 
-    /** Creates a fake UserPreferences backed by in-memory vars. */
-    private fun createFakePrefs(initialBucketIds: Set<Long> = emptySet()): UserPreferences {
+    /** Creates a fake UserPreferences backed by in-memory vars, optionally with a choice stored by version 2.3 or older. */
+    private fun createFakePrefs(folders: FolderSelection? = null, oldTicked: Set<Long> = emptySet()): UserPreferences {
         val prefs = mock<UserPreferences>()
-        var storedBucketIds = initialBucketIds
-        whenever(prefs.selectedBucketIds).thenAnswer { storedBucketIds }
-        doAnswer { storedBucketIds = it.getArgument(0); null }
-            .whenever(prefs).selectedBucketIds = any()
+        var imageFolders = folders
+        var videoFolders: FolderSelection? = null
+        var indexVideos = false
+        whenever(prefs.imageFolders).thenAnswer { imageFolders }
+        doAnswer { imageFolders = it.getArgument(0); null }.whenever(prefs).imageFolders = anyOrNull()
+        whenever(prefs.videoFolders).thenAnswer { videoFolders }
+        doAnswer { videoFolders = it.getArgument(0); null }.whenever(prefs).videoFolders = anyOrNull()
+        whenever(prefs.indexVideos).thenAnswer { indexVideos }
+        doAnswer { indexVideos = it.getArgument(0); null }.whenever(prefs).indexVideos = any()
+        whenever(prefs.oldSelectedBucketIds).thenReturn(oldTicked)
         whenever(prefs.useFuzzySearch).thenReturn(false)
         whenever(prefs.gridColumns).thenReturn(3)
         whenever(prefs.sortOrder).thenReturn("ALPHABETICAL")
@@ -89,7 +96,7 @@ class MainViewModelFolderSelectionTest {
 
     @Test
     fun `loadBuckets - fresh app (no stored selection) shows all folders checked`() = runTest {
-        val prefs = createFakePrefs(emptySet()) // empty = "all" in storage
+        val prefs = createFakePrefs()
         val vm = createViewModel(prefs)
 
         vm.loadBuckets()
@@ -102,7 +109,7 @@ class MainViewModelFolderSelectionTest {
 
     @Test
     fun `loadBuckets - with subset stored shows only those checked`() = runTest {
-        val prefs = createFakePrefs(setOf(1L, 3L))
+        val prefs = createFakePrefs(FolderSelection(setOf(2L, 4L)))
         val vm = createViewModel(prefs)
 
         vm.loadBuckets()
@@ -112,29 +119,56 @@ class MainViewModelFolderSelectionTest {
     }
 
     @Test
-    fun `loadBuckets - stored bucket ID no longer in available buckets`() = runTest {
-        // User previously selected bucket 5 which no longer exists on device
-        val prefs = createFakePrefs(setOf(1L, 5L))
-        val vm = createViewModel(prefs)
+    fun `loadBuckets - a folder created since the last choice is ticked`() = runTest {
+        // Folder 4 appeared after folder 3 was unticked.
+        val vm = createViewModel(createFakePrefs(FolderSelection(setOf(3L))))
 
         vm.loadBuckets()
 
-        val state = vm.uiState.value
-        // Stored IDs shown as-is; bucket 5 won't appear in the list but stays in selection
-        assertEquals(setOf(1L, 5L), state.selectedBucketIds)
+        assertEquals(setOf(1L, 2L, 4L), vm.uiState.value.selectedBucketIds)
     }
 
     @Test
-    fun `loadBuckets - previously had 3 folders stored, now 4 available, only stored 3 shown checked`() = runTest {
-        // User selected folders 1,2,3 last time. Now folder 4 appeared (new app, SD card, etc.)
-        val prefs = createFakePrefs(setOf(1L, 2L, 3L))
+    fun `choice from an older version - folders that weren't ticked stay unticked, later ones are new`() = runTest {
+        whenever(mockScanner.canSeeAllImages()).thenReturn(true)
+        val prefs = createFakePrefs(oldTicked = setOf(1L, 2L, 3L))
         val vm = createViewModel(prefs)
 
         vm.loadBuckets()
+        assertEquals(setOf(1L, 2L, 3L), vm.uiState.value.selectedBucketIds)
+        assertEquals(FolderSelection(setOf(4L)), prefs.imageFolders)
 
-        val state = vm.uiState.value
-        assertEquals("Only previously stored 3 should be checked", setOf(1L, 2L, 3L), state.selectedBucketIds)
-        assertEquals("All 4 should be available in list", 4, state.availableBuckets.size)
+        whenever(mockScanner.getAvailableBuckets()).thenReturn(fakeBuckets + MediaStoreScanner.ImageBucket(5L, "New", 1))
+        vm.loadBuckets()
+        assertEquals(setOf(1L, 2L, 3L, 5L), vm.uiState.value.selectedBucketIds)
+    }
+
+    @Test
+    fun `choice from an older version - not stored while some folders are hidden`() = runTest {
+        whenever(mockScanner.canSeeAllImages()).thenReturn(false)
+        whenever(mockScanner.getAvailableBuckets()).thenReturn(fakeBuckets.take(2))
+        val prefs = createFakePrefs(oldTicked = setOf(1L))
+        val repo = ImageRepository(mockDao, mockScanner, mockOcr, prefs, testDispatcher)
+
+        assertEquals(FolderSelection(setOf(2L)), repo.getImageFolders())
+        assertEquals(null, prefs.imageFolders)
+    }
+
+    @Test
+    fun `choice from an older version - nothing is scanned or removed when folders can't be read`() = runTest {
+        whenever(mockScanner.canSeeAllImages()).thenReturn(true)
+        whenever(mockScanner.getAvailableBuckets()).thenReturn(emptyList())
+        whenever(mockDao.getAllTracked()).thenReturn(flowOf(listOf(TrackedImage(1L, 1L))))
+        val prefs = createFakePrefs(oldTicked = setOf(1L))
+        val vm = createViewModel(prefs)
+
+        vm.startScan()
+        vm.loadBuckets()
+        vm.confirmBucketSelection()
+
+        verify(mockScanner, never()).scanImages(any())
+        verify(mockDao, never()).deleteByIds(any())
+        assertEquals(null, prefs.imageFolders)
     }
 
     // ---------------------------------------------------------------
@@ -143,7 +177,7 @@ class MainViewModelFolderSelectionTest {
 
     @Test
     fun `selectAll - when none selected, selects all`() = runTest {
-        val prefs = createFakePrefs(emptySet())
+        val prefs = createFakePrefs()
         val vm = createViewModel(prefs)
         vm.loadBuckets()
 
@@ -158,7 +192,7 @@ class MainViewModelFolderSelectionTest {
 
     @Test
     fun `selectAll - when all selected, deselects all`() = runTest {
-        val prefs = createFakePrefs(emptySet())
+        val prefs = createFakePrefs()
         val vm = createViewModel(prefs)
         vm.loadBuckets()
         assertEquals("Precondition - all selected", allBucketIds, vm.uiState.value.selectedBucketIds)
@@ -170,7 +204,7 @@ class MainViewModelFolderSelectionTest {
 
     @Test
     fun `selectAll - when some selected, selects all`() = runTest {
-        val prefs = createFakePrefs(setOf(1L, 2L))
+        val prefs = createFakePrefs(FolderSelection(setOf(3L, 4L)))
         val vm = createViewModel(prefs)
         vm.loadBuckets()
         assertEquals("Precondition - 2 selected", setOf(1L, 2L), vm.uiState.value.selectedBucketIds)
@@ -182,7 +216,7 @@ class MainViewModelFolderSelectionTest {
 
     @Test
     fun `selectAll toggle round-trip - all on then all off then all on`() = runTest {
-        val prefs = createFakePrefs(emptySet())
+        val prefs = createFakePrefs()
         val vm = createViewModel(prefs)
         vm.loadBuckets()
 
@@ -204,7 +238,7 @@ class MainViewModelFolderSelectionTest {
 
     @Test
     fun `toggleBucket - adds bucket when not selected`() = runTest {
-        val prefs = createFakePrefs(emptySet())
+        val prefs = createFakePrefs()
         val vm = createViewModel(prefs)
         vm.loadBuckets()
         // Deselect all first
@@ -217,7 +251,7 @@ class MainViewModelFolderSelectionTest {
 
     @Test
     fun `toggleBucket - removes bucket when already selected`() = runTest {
-        val prefs = createFakePrefs(emptySet())
+        val prefs = createFakePrefs()
         val vm = createViewModel(prefs)
         vm.loadBuckets()
         // All are selected initially
@@ -229,7 +263,7 @@ class MainViewModelFolderSelectionTest {
 
     @Test
     fun `toggleBucket - removing last bucket results in empty set`() = runTest {
-        val prefs = createFakePrefs(setOf(1L))
+        val prefs = createFakePrefs(FolderSelection(setOf(2L, 3L, 4L)))
         val vm = createViewModel(prefs)
         vm.loadBuckets()
 
@@ -243,69 +277,75 @@ class MainViewModelFolderSelectionTest {
     // ---------------------------------------------------------------
 
     @Test
-    fun `confirm - all selected stores empty set and scans everything`() = runTest {
-        val prefs = createFakePrefs(emptySet())
+    fun `confirm - all selected scans everything`() = runTest {
+        val prefs = createFakePrefs(FolderSelection(setOf(1L, 99L)))
         val vm = createViewModel(prefs)
         vm.loadBuckets()
-        // All are selected
-
-        whenever(mockScanner.scanImages(isNull())).thenReturn(flowOf(emptyList()))
+        vm.toggleBucket(1L)
+        whenever(mockScanner.scanImages(any())).thenReturn(flowOf(emptyList()))
 
         vm.confirmBucketSelection()
 
-        // Should store empty set (meaning "all / no filter")
-        verify(prefs).selectedBucketIds = emptySet()
+        assertEquals(FolderSelection(), prefs.imageFolders)
+        verify(mockScanner).scanImages(FolderSelection())
         assertFalse("Picker should be dismissed", vm.uiState.value.showFolderPicker)
     }
 
     @Test
-    fun `confirm - subset selected stores that subset`() = runTest {
-        val prefs = createFakePrefs(emptySet())
+    fun `confirm - subset selected stores the unticked folders, keeping ones that are away`() = runTest {
+        val prefs = createFakePrefs(FolderSelection(setOf(1L, 99L)))
         val vm = createViewModel(prefs)
         vm.loadBuckets()
-
-        // Deselect buckets 3 and 4
+        vm.toggleBucket(1L)
         vm.toggleBucket(3L)
         vm.toggleBucket(4L)
-
-        whenever(mockScanner.scanImages(setOf(1L, 2L))).thenReturn(flowOf(emptyList()))
+        whenever(mockScanner.scanImages(any())).thenReturn(flowOf(emptyList()))
 
         vm.confirmBucketSelection()
 
-        verify(prefs).selectedBucketIds = setOf(1L, 2L)
+        assertEquals(FolderSelection(setOf(3L, 4L, 99L)), prefs.imageFolders)
     }
 
     @Test
-    fun `confirm - nothing selected does not start scan`() = runTest {
-        val prefs = createFakePrefs(emptySet())
+    fun `confirm - nothing selected means no images, and keeps the video settings`() = runTest {
+        whenever(mockScanner.getAvailableVideoBuckets()).thenReturn(listOf(
+            MediaStoreScanner.VideoBucket(7L, "Camera", 3), MediaStoreScanner.VideoBucket(8L, "Movies", 2)
+        ))
+        val prefs = createFakePrefs()
         val vm = createViewModel(prefs)
         vm.loadBuckets()
-
-        // Deselect all
         vm.selectAllBuckets()
-        assertEquals("Precondition - nothing selected", emptySet<Long>(), vm.uiState.value.selectedBucketIds)
+        vm.toggleIndexVideos()
+        vm.toggleVideoBucket(8L)
+        whenever(mockScanner.scanImages(any())).thenReturn(flowOf(emptyList()))
 
         vm.confirmBucketSelection()
 
-        // Scanner should NOT be called with null (which would scan everything)
-        verify(mockScanner, never()).scanImages(isNull())
-        // Scanner should NOT be called at all — no scan when nothing selected
-        verify(mockScanner, never()).scanImages(anyOrNull())
-        assertFalse("Picker should be dismissed", vm.uiState.value.showFolderPicker)
+        assertTrue(prefs.imageFolders!!.none)
+        assertTrue(prefs.indexVideos)
+        assertEquals(FolderSelection(setOf(8L)), prefs.videoFolders)
+        for (id in allBucketIds + 5L) assertFalse(id in prefs.imageFolders!!)
+
+        vm.loadBuckets()
+        assertEquals(emptySet<Long>(), vm.uiState.value.selectedBucketIds)
+
+        vm.toggleBucket(2L)
+        vm.confirmBucketSelection()
+        assertEquals(FolderSelection(setOf(1L, 3L, 4L)), prefs.imageFolders)
     }
 
     @Test
     fun `confirm - triggers scan after saving`() = runTest {
-        val prefs = createFakePrefs(emptySet())
+        val prefs = createFakePrefs()
         val vm = createViewModel(prefs)
         vm.loadBuckets()
 
-        whenever(mockScanner.scanImages(isNull())).thenReturn(flowOf(emptyList()))
+        whenever(mockScanner.scanImages(any())).thenReturn(flowOf(emptyList()))
 
         vm.confirmBucketSelection()
 
         // Scan should have been triggered
-        verify(mockScanner, atLeast(1)).scanImages(anyOrNull())
+        verify(mockScanner, atLeast(1)).scanImages(any())
     }
 
     // ---------------------------------------------------------------
@@ -314,7 +354,7 @@ class MainViewModelFolderSelectionTest {
 
     @Test
     fun `dismiss - restores previously saved selection`() = runTest {
-        val prefs = createFakePrefs(setOf(1L, 2L))
+        val prefs = createFakePrefs(FolderSelection(setOf(3L, 4L)))
         val vm = createViewModel(prefs)
         vm.loadBuckets()
 
@@ -330,7 +370,7 @@ class MainViewModelFolderSelectionTest {
 
     @Test
     fun `dismiss - with empty stored (meaning all) restores all checked`() = runTest {
-        val prefs = createFakePrefs(emptySet())
+        val prefs = createFakePrefs()
         val vm = createViewModel(prefs)
         vm.loadBuckets()
 
@@ -348,7 +388,7 @@ class MainViewModelFolderSelectionTest {
 
     @Test
     fun `confirm then reopen - round trip preserves subset selection`() = runTest {
-        val prefs = createFakePrefs(emptySet())
+        val prefs = createFakePrefs()
         val vm = createViewModel(prefs)
 
         // Open, select only 1 and 2
@@ -357,7 +397,7 @@ class MainViewModelFolderSelectionTest {
         vm.toggleBucket(1L)
         vm.toggleBucket(2L)
 
-        whenever(mockScanner.scanImages(setOf(1L, 2L))).thenReturn(flowOf(emptyList()))
+        whenever(mockScanner.scanImages(any())).thenReturn(flowOf(emptyList()))
         vm.confirmBucketSelection()
 
         // Reopen
@@ -368,45 +408,17 @@ class MainViewModelFolderSelectionTest {
 
     @Test
     fun `confirm all then reopen - should show all checked`() = runTest {
-        val prefs = createFakePrefs(emptySet())
+        val prefs = createFakePrefs()
         val vm = createViewModel(prefs)
 
         vm.loadBuckets()
         // All already selected, confirm
-        whenever(mockScanner.scanImages(isNull())).thenReturn(flowOf(emptyList()))
+        whenever(mockScanner.scanImages(any())).thenReturn(flowOf(emptyList()))
         vm.confirmBucketSelection()
 
         // Reopen
         vm.loadBuckets()
 
         assertEquals("All should be checked on reopen", allBucketIds, vm.uiState.value.selectedBucketIds)
-    }
-
-    // ---------------------------------------------------------------
-    // Repository - scan with bucket filter
-    // ---------------------------------------------------------------
-
-    @Test
-    fun `repository startScan - empty bucket IDs means scan all (null to scanner)`() = runTest {
-        val prefs = createFakePrefs(emptySet())
-        val repo = ImageRepository(mockDao, mockScanner, mockOcr, prefs, testDispatcher)
-
-        whenever(mockScanner.scanImages(isNull())).thenReturn(flowOf(emptyList()))
-
-        repo.startScan()
-
-        verify(mockScanner).scanImages(isNull())
-    }
-
-    @Test
-    fun `repository startScan - specific bucket IDs passed to scanner`() = runTest {
-        val prefs = createFakePrefs(setOf(1L, 2L))
-        val repo = ImageRepository(mockDao, mockScanner, mockOcr, prefs, testDispatcher)
-
-        whenever(mockScanner.scanImages(setOf(1L, 2L))).thenReturn(flowOf(emptyList()))
-
-        repo.startScan()
-
-        verify(mockScanner).scanImages(setOf(1L, 2L))
     }
 }

@@ -8,16 +8,34 @@ class UserPreferences(context: Context) {
     private val prefs: SharedPreferences =
         context.getSharedPreferences("grepdroid_prefs", Context.MODE_PRIVATE)
 
-    var selectedBucketIds: Set<Long>
-        get() = prefs.getStringSet(KEY_BUCKET_IDS, null)
-            ?.mapNotNull { it.toLongOrNull() }
-            ?.toSet()
-            ?: emptySet()
-        set(value) {
-            prefs.edit()
-                .putStringSet(KEY_BUCKET_IDS, value.map { it.toString() }.toSet())
-                .apply()
-        }
+    /** Null until chosen in this version of the app; see [oldSelectedBucketIds]. */
+    var imageFolders: FolderSelection?
+        get() = getFolders(KEY_UNTICKED_IMAGE_FOLDERS, KEY_NO_IMAGE_FOLDERS)
+        set(value) = setFolders(KEY_UNTICKED_IMAGE_FOLDERS, KEY_NO_IMAGE_FOLDERS, value)
+
+    /** Null until chosen in this version of the app; see [oldSelectedVideoBucketIds]. */
+    var videoFolders: FolderSelection?
+        get() = getFolders(KEY_UNTICKED_VIDEO_FOLDERS, KEY_NO_VIDEO_FOLDERS)
+        set(value) = setFolders(KEY_UNTICKED_VIDEO_FOLDERS, KEY_NO_VIDEO_FOLDERS, value)
+
+    /** Up to version 2.3 the ticked folders were stored instead, with empty meaning all. */
+    val oldSelectedBucketIds: Set<Long> get() = getIds(KEY_BUCKET_IDS).orEmpty()
+
+    /** See [oldSelectedBucketIds]. */
+    val oldSelectedVideoBucketIds: Set<Long> get() = getIds(KEY_VIDEO_BUCKET_IDS).orEmpty()
+
+    private fun getIds(key: String): Set<Long>? =
+        prefs.getStringSet(key, null)?.mapNotNull { it.toLongOrNull() }?.toSet()
+
+    private fun getFolders(untickedKey: String, noneKey: String): FolderSelection? =
+        getIds(untickedKey)?.let { FolderSelection(it, prefs.getBoolean(noneKey, false)) }
+
+    private fun setFolders(untickedKey: String, noneKey: String, value: FolderSelection?) {
+        prefs.edit()
+            .putStringSet(untickedKey, value?.unticked?.map { it.toString() }?.toSet())
+            .putBoolean(noneKey, value?.none ?: false)
+            .apply()
+    }
 
     var useFuzzySearch: Boolean
         get() = prefs.getBoolean(KEY_FUZZY_SEARCH, false)
@@ -41,17 +59,6 @@ class UserPreferences(context: Context) {
         get() = prefs.getBoolean(KEY_INDEX_VIDEOS, false)
         set(value) {
             prefs.edit().putBoolean(KEY_INDEX_VIDEOS, value).apply()
-        }
-
-    var selectedVideoBucketIds: Set<Long>
-        get() = prefs.getStringSet(KEY_VIDEO_BUCKET_IDS, null)
-            ?.mapNotNull { it.toLongOrNull() }
-            ?.toSet()
-            ?: emptySet()
-        set(value) {
-            prefs.edit()
-                .putStringSet(KEY_VIDEO_BUCKET_IDS, value.map { it.toString() }.toSet())
-                .apply()
         }
 
     var defaultGalleryPackage: String?
@@ -87,6 +94,10 @@ class UserPreferences(context: Context) {
 
     companion object {
         private const val KEY_BUCKET_IDS = "selected_bucket_ids"
+        private const val KEY_UNTICKED_IMAGE_FOLDERS = "unticked_image_folders"
+        private const val KEY_NO_IMAGE_FOLDERS = "no_image_folders"
+        private const val KEY_UNTICKED_VIDEO_FOLDERS = "unticked_video_folders"
+        private const val KEY_NO_VIDEO_FOLDERS = "no_video_folders"
         private const val KEY_FUZZY_SEARCH = "use_fuzzy_search"
         private const val KEY_GRID_COLUMNS = "grid_columns"
         private const val KEY_SORT_ORDER = "sort_order"

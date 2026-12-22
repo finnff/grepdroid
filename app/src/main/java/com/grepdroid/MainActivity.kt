@@ -38,6 +38,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // Rotating the screen isn't opening the app anew.
+        if (savedInstanceState == null) (application as GrepdroidApp).repository.allowAutomaticScans()
         requestPermissionsIfNeeded()
 
         setContent {
@@ -50,6 +52,27 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    /** Also runs when returning to the app, e.g. after taking a photo. */
+    override fun onStart() {
+        super.onStart()
+        if (canReadSomeMedia()) (application as GrepdroidApp).repository.checkForChanges()
+    }
+
+    private fun canReadSomeMedia(): Boolean {
+        val permissions = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                add(Manifest.permission.READ_MEDIA_IMAGES)
+                add(Manifest.permission.READ_MEDIA_VIDEO)
+            } else {
+                add(Manifest.permission.READ_EXTERNAL_STORAGE)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                add(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED)
+            }
+        }
+        return permissions.any { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }
     }
 
     private fun requestPermissionsIfNeeded() {
@@ -66,9 +89,7 @@ class MainActivity : ComponentActivity() {
             ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
         }
 
-        if (allGranted) {
-            (application as GrepdroidApp).repository.startScan()
-        } else {
+        if (!allGranted) {
             // Asking for "selected photos" access too makes Android 14+ report it as such,
             // instead of briefly pretending the app has full access.
             val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {

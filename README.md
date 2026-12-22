@@ -25,7 +25,8 @@ Android app that OCR-scans your photo gallery **and your videos** and lets you s
 - **App chooser with remembered defaults** — pick which gallery / player to use once and the app remembers it; clear it any time from the chooser dialog
 
 ### Controls
-- **Folder picker** — pick image folders and video folders independently; video indexing is opt-in (off by default, since it's slower than images)
+- **Automatic scanning** — new, changed and deleted files are picked up every time you open or return to the app
+- **Folder picker** — pick image folders and video folders independently; new folders are included unless you untick them; video indexing is opt-in (off by default, since it's slower than images)
 - **Transcribe speech** — under *Index videos* in the folder picker. Needs a one-time ~670 MB model download (button right there). Runs after each scan, newest videos first; uses 2 CPU threads on battery and 4 while charging, and pauses if the phone gets too hot
 - **Grid layout toggle** — 2 / 3 / 4 columns
 - **Sort control** — best match, alphabetical, newest first, oldest first
