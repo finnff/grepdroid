@@ -55,6 +55,19 @@ fun SearchScreen(
     val scope = rememberCoroutineScope()
     var showRegenDialog by remember { mutableStateOf(false) }
 
+    // The grid holds on to the item at the top when its contents change. Go back to the top
+    // together with the results of a new search/sort/filter (scrolling any earlier would
+    // hold on to the old first item), or when more matches arrive while already at the top.
+    SideEffect {
+        val shown = viewModel.shownResults
+        val newInputs = shown.inputs != uiState.resultsFor
+        if (newInputs || shown.results !== uiState.searchResults) {
+            if (newInputs || !gridState.canScrollBackward) gridState.requestScrollToItem(0)
+            shown.inputs = uiState.resultsFor
+            shown.results = uiState.searchResults
+        }
+    }
+
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
@@ -232,7 +245,7 @@ fun SearchScreen(
                 }
             }
 
-            if (uiState.searchResults.isEmpty() && uiState.searchQuery.isNotEmpty()) {
+            if (uiState.searchResults.isEmpty() && uiState.searchQuery.isNotBlank() && !uiState.isSearchPending) {
                 Box(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center

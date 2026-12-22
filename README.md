@@ -45,6 +45,7 @@ Android app that OCR-scans your photo gallery **and your videos** and lets you s
 
 - `READ_MEDIA_IMAGES` — required for image scanning
 - `READ_MEDIA_VIDEO` — required only if you turn on video indexing; you can decline this and still use image search
+- `READ_MEDIA_VISUAL_USER_SELECTED` — lets the app recognise *Allow limited access* (Android 14+), so it doesn't mistake photos it can't see for deleted ones
 - `INTERNET` — used only to download the speech model when you tap *Download* (from Hugging Face / the sherpa-onnx GitHub release, verified by SHA-256). Nothing is ever uploaded
 
 ## Building
@@ -59,3 +60,5 @@ Android app that OCR-scans your photo gallery **and your videos** and lets you s
 ```bash
 ./gradlew test
 ```
+
+The database and UI tests in `app/src/androidTest` need a device. Run `./gradlew connectedDebugAndroidTest` on an emulator only: it uninstalls the app afterwards, which would delete the index on your own phone.

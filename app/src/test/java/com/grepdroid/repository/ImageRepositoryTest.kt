@@ -6,19 +6,24 @@ import com.grepdroid.data.ProcessedVideo
 import com.grepdroid.data.UserPreferences
 import com.grepdroid.data.VideoProcessor
 import com.grepdroid.data.db.ImageDao
+import com.grepdroid.data.db.ImageHit
 import com.grepdroid.data.db.ScannedImage
 import com.grepdroid.data.db.TrackedImage
 import com.grepdroid.data.db.TrackedVideo
 import com.grepdroid.data.db.VideoDao
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.mockito.kotlin.any
+import org.mockito.kotlin.argumentCaptor
 import org.mockito.kotlin.atLeast
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
@@ -90,6 +95,7 @@ class ImageRepositoryTest {
                 TrackedImage(2L, 2000L)
             )
 
+            whenever(mockMediaStoreScanner.canSeeAllImages()).thenReturn(true)
             whenever(mockMediaStoreScanner.scanImages()).thenReturn(flowOf(allImages))
             whenever(mockDao.getAllTracked()).thenReturn(flowOf(trackedImages))
 
@@ -144,25 +150,25 @@ class ImageRepositoryTest {
 
     @Test
     fun `search sanitizes query and delegates to dao`() {
-        val results = flowOf(listOf(ScannedImage(1L, "", "", 0, "", 0)))
-        whenever(mockDao.search("test*")).thenReturn(results)
+        val results = flowOf(listOf(ImageHit(1L, "", "", 0)))
+        whenever(mockDao.search("\"test*\"")).thenReturn(results)
 
         val repository = ImageRepository(mockDao, mockMediaStoreScanner, mockOcrProcessor)
         repository.search("test")
 
-        verify(mockDao).search("test*")
+        verify(mockDao).search("\"test*\"")
     }
 
     @Test
     fun `search with FTS-hostile query still delegates sanitized value to dao`() {
-        val results = flowOf(listOf(ScannedImage(1L, "", "", 0, "", 0)))
-        whenever(mockDao.search("ab c*")).thenReturn(results)
+        val results = flowOf(listOf(ImageHit(1L, "", "", 0)))
+        whenever(mockDao.search("\"a b\" \"(c*\"")).thenReturn(results)
 
         val repository = ImageRepository(mockDao, mockMediaStoreScanner, mockOcrProcessor)
         val flow = repository.search("a*b (c")
 
         assertNotNull(flow)
-        verify(mockDao).search("ab c*")
+        verify(mockDao).search("\"a b\" \"(c*\"")
     }
 
     @Test
@@ -201,6 +207,7 @@ class ImageRepositoryTest {
 
             whenever(mockMediaStoreScanner.scanImages()).thenReturn(flowOf(emptyList()))
             whenever(mockDao.getAllTracked()).thenReturn(flowOf(emptyList()))
+            whenever(mockMediaStoreScanner.canSeeAllVideos()).thenReturn(true)
             whenever(mockMediaStoreScanner.scanVideos()).thenReturn(flowOf(currentVideos))
             whenever(mockVideoDao.getAllTracked()).thenReturn(flowOf(trackedVideos))
             whenever(mockVideoProcessor.process(any(), any())).thenReturn(
@@ -221,6 +228,94 @@ class ImageRepositoryTest {
 
             verify(mockVideoDao).deleteByIds(listOf(1L))
             verify(mockVideoProcessor).deleteThumbnail(1L)
+        }
+    }
+
+    @Test
+    fun `keeps the index when the app can't see every image`() {
+        val testDispatcher = StandardTestDispatcher()
+        runTest(testDispatcher) {
+            whenever(mockMediaStoreScanner.canSeeAllImages()).thenReturn(false)
+            whenever(mockMediaStoreScanner.scanImages()).thenReturn(flowOf(emptyList()))
+            whenever(mockDao.getAllTracked()).thenReturn(flowOf(listOf(TrackedImage(1L, 1000L))))
+
+            val repo = ImageRepository(mockDao, mockMediaStoreScanner, mockOcrProcessor, dispatcher = testDispatcher)
+            repo.startScan()
+            advanceUntilIdle()
+
+            verify(mockDao, never()).deleteByIds(any())
+        }
+    }
+
+    @Test
+    fun `keeps the index and thumbnails when the app can't see every video`() {
+        val testDispatcher = StandardTestDispatcher()
+        runTest(testDispatcher) {
+            val mockPrefs = mock<UserPreferences>()
+            whenever(mockPrefs.indexVideos).thenReturn(true)
+            whenever(mockMediaStoreScanner.canSeeAllImages()).thenReturn(true)
+            whenever(mockMediaStoreScanner.canSeeAllVideos()).thenReturn(false)
+            whenever(mockMediaStoreScanner.scanImages()).thenReturn(flowOf(emptyList()))
+            whenever(mockDao.getAllTracked()).thenReturn(flowOf(emptyList()))
+            whenever(mockMediaStoreScanner.scanVideos()).thenReturn(flowOf(emptyList()))
+            whenever(mockVideoDao.getAllTracked()).thenReturn(flowOf(listOf(TrackedVideo(1L, 1000L))))
+
+            val repo = ImageRepository(
+                mockDao, mockMediaStoreScanner, mockOcrProcessor, mockPrefs,
+                dispatcher = testDispatcher, videoDao = mockVideoDao, videoProcessor = mockVideoProcessor
+            )
+            repo.startScan()
+            advanceUntilIdle()
+
+            verify(mockMediaStoreScanner).scanVideos()
+            verify(mockVideoDao, never()).deleteByIds(any())
+            verify(mockVideoProcessor, never()).deleteThumbnail(any())
+        }
+    }
+
+    @Test
+    fun `a failed gallery query keeps the index and later scans still work`() {
+        val testDispatcher = StandardTestDispatcher()
+        runTest(testDispatcher) {
+            whenever(mockMediaStoreScanner.canSeeAllImages()).thenReturn(true)
+            whenever(mockMediaStoreScanner.scanImages()).thenReturn(flow { throw java.io.IOException("no cursor") })
+            whenever(mockDao.getAllTracked()).thenReturn(flowOf(listOf(TrackedImage(1L, 1000L))))
+            whenever(mockOcrProcessor.extractTextFromUri(any())).thenReturn("text")
+
+            val repo = ImageRepository(mockDao, mockMediaStoreScanner, mockOcrProcessor, dispatcher = testDispatcher)
+            repo.startScan()
+            advanceUntilIdle()
+
+            verify(mockDao, never()).deleteByIds(any())
+            assertFalse(repo.isScanning.value)
+
+            whenever(mockMediaStoreScanner.scanImages()).thenReturn(
+                flowOf(listOf(MediaStoreScanner.ImageItem(2L, "new.jpg", 2000L, "content://2")))
+            )
+            repo.startScan()
+            advanceUntilIdle()
+
+            verify(mockDao).upsert(any())
+        }
+    }
+
+    @Test
+    fun `deletes many images in batches SQLite accepts`() {
+        val testDispatcher = StandardTestDispatcher()
+        runTest(testDispatcher) {
+            val gone = (1L..2500L).toList()
+            whenever(mockMediaStoreScanner.canSeeAllImages()).thenReturn(true)
+            whenever(mockMediaStoreScanner.scanImages()).thenReturn(flowOf(emptyList()))
+            whenever(mockDao.getAllTracked()).thenReturn(flowOf(gone.map { TrackedImage(it, 1L) }))
+
+            val repo = ImageRepository(mockDao, mockMediaStoreScanner, mockOcrProcessor, dispatcher = testDispatcher)
+            repo.startScan()
+            advanceUntilIdle()
+
+            val batches = argumentCaptor<List<Long>>()
+            verify(mockDao, atLeast(1)).deleteByIds(batches.capture())
+            assertTrue(batches.allValues.all { it.size <= 999 })
+            assertEquals(gone, batches.allValues.flatten())
         }
     }
 }

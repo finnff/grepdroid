@@ -44,8 +44,32 @@ data class UiState(
     val sortOrder: SortOrder = SortOrder.BEST_MATCH,
     val totalImagesInSelection: Int = 0,
     val totalVideosInSelection: Int = 0,
-    val mediaFilter: MediaFilter = MediaFilter.BOTH
+    val mediaFilter: MediaFilter = MediaFilter.BOTH,
+    /** What [searchResults] is the answer to. Null until the first search. */
+    val resultsFor: SearchInputs? = null
+) {
+    /** True while [searchResults] is still the answer to something else. */
+    val isSearchPending: Boolean
+        get() = searchQuery.isNotBlank() &&
+            resultsFor != SearchInputs(searchQuery, isFuzzySearch, sortOrder, mediaFilter)
+}
+
+data class SearchInputs(
+    val query: String,
+    val fuzzy: Boolean,
+    val sort: SortOrder,
+    val filter: MediaFilter
 )
+
+/** What the result grid last scrolled for. See [MainViewModel.shownResults]. */
+internal class ShownResults {
+    var inputs: SearchInputs? = null
+    var results: List<MediaResult> = emptyList()
+}
+
+/** Files saved in the same second fall back to the order the phone added them. */
+private val newestFirst: Comparator<MediaResult> =
+    compareByDescending<MediaResult> { it.dateModified }.thenByDescending { it.id }
 
 @OptIn(FlowPreview::class, ExperimentalCoroutinesApi::class)
 class MainViewModel(
@@ -74,10 +98,11 @@ class MainViewModel(
     private val _sortOrder = MutableStateFlow(_uiState.value.sortOrder)
     private val _mediaFilter = MutableStateFlow(_uiState.value.mediaFilter)
 
-    private val _scrollToTopRequest = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
-    val scrollToTopRequest = _scrollToTopRequest.asSharedFlow()
+    /** The query behind the results on screen, which can lag behind what's being typed. */
+    val lastSearchQuery: String get() = _uiState.value.resultsFor?.query.orEmpty()
 
-    val lastSearchQuery: String get() = _searchQuery.value
+    /** Outlives the search screen, so returning from a detail screen doesn't scroll. */
+    internal val shownResults = ShownResults()
 
     init {
         viewModelScope.launch {
@@ -122,49 +147,38 @@ class MainViewModel(
         }
 
         viewModelScope.launch {
-            combine(
-                _searchQuery.debounce(300).distinctUntilChanged(),
+            val matches = combine(
+                _searchQuery.debounce { if (it.isBlank()) 0L else 300L }.distinctUntilChanged(),
                 _isFuzzyMode,
-                _sortOrder,
-                _mediaFilter
-            ) { query, fuzzy, sort, filter ->
-                SearchInputs(query, fuzzy, sort, filter)
-            }.flatMapLatest { (query, fuzzy, sort, filter) ->
-                if (query.isBlank()) {
-                    flowOf(emptyList())
-                } else if (fuzzy) {
-                    combine(
+                ::Pair
+            ).flatMapLatest { (query, fuzzy) ->
+                val found: Flow<List<MediaResult>> = when {
+                    query.isBlank() -> flowOf(emptyList())
+                    fuzzy -> combine(
                         repository.fuzzySearch(query),
                         repository.fuzzySearchVideos(query)
                     ) { imgs, vids ->
-                        val merged: List<MediaResult> =
-                            imgs.map { MediaResult.Image(it.image, it.matchPercent) } +
-                                vids.map { MediaResult.Video(it.video, it.matchPercent) }
-                        sortResults(applyFilter(merged, filter), sort)
+                        imgs.map { MediaResult.Image(it.image, it.matchPercent) } +
+                            vids.map { MediaResult.Video(it.video, it.matchPercent) }
                     }
-                } else {
-                    combine(
+                    else -> combine(
                         repository.search(query),
                         repository.searchVideos(query)
                     ) { imgs, vids ->
-                        val merged: List<MediaResult> =
-                            imgs.map { MediaResult.Image(it) } +
-                                vids.map { MediaResult.Video(it) }
-                        sortResults(applyFilter(merged, filter), sort)
+                        imgs.map { MediaResult.Image(it) } + vids.map { MediaResult.Video(it) }
                     }
                 }
-            }.collect { result ->
-                _uiState.update { it.copy(searchResults = result) }
+                found.map { Triple(query, fuzzy, it) }
+            }
+            // Every match is sorted, however many there are: a cap would have to be applied
+            // after sorting, or "newest" would mean the newest of an arbitrary selection.
+            combine(matches, _sortOrder, _mediaFilter) { (query, fuzzy, results), sort, filter ->
+                SearchInputs(query, fuzzy, sort, filter) to sortResults(applyFilter(results, filter), sort)
+            }.conflate().flowOn(ioDispatcher).collect { (inputs, results) ->
+                _uiState.update { it.copy(searchResults = results, resultsFor = inputs) }
             }
         }
     }
-
-    private data class SearchInputs(
-        val query: String,
-        val fuzzy: Boolean,
-        val sort: SortOrder,
-        val filter: MediaFilter
-    )
 
     private fun applyFilter(
         results: List<MediaResult>,
@@ -180,18 +194,18 @@ class MainViewModel(
         sort: SortOrder
     ): List<MediaResult> = when (sort) {
         SortOrder.BEST_MATCH -> results.sortedWith(
-            compareByDescending<MediaResult> { it.matchPercent ?: -1 }
-                .thenByDescending { it.dateModified }
+            compareByDescending<MediaResult> { it.matchPercent ?: -1 }.then(newestFirst)
         )
-        SortOrder.ALPHABETICAL -> results.sortedBy { it.displayName.lowercase() }
-        SortOrder.NEWEST_FIRST -> results.sortedByDescending { it.dateModified }
-        SortOrder.OLDEST_FIRST -> results.sortedBy { it.dateModified }
+        SortOrder.ALPHABETICAL -> results.map { it.displayName.lowercase() to it }
+            .sortedWith(compareBy<Pair<String, MediaResult>> { it.first }.thenBy(newestFirst) { it.second })
+            .map { it.second }
+        SortOrder.NEWEST_FIRST -> results.sortedWith(newestFirst)
+        SortOrder.OLDEST_FIRST -> results.sortedWith(newestFirst.reversed())
     }
 
     fun onSearchQueryChange(query: String) {
         _searchQuery.value = query
         _uiState.update { it.copy(searchQuery = query) }
-        _scrollToTopRequest.tryEmit(Unit)
     }
 
     fun startScan() {
@@ -208,8 +222,7 @@ class MainViewModel(
 
     fun clearSearch() {
         _searchQuery.value = ""
-        _uiState.update { it.copy(searchQuery = "", searchResults = emptyList()) }
-        _scrollToTopRequest.tryEmit(Unit)
+        _uiState.update { it.copy(searchQuery = "") }
     }
 
     fun toggleFuzzySearch() {
@@ -239,7 +252,6 @@ class MainViewModel(
         _mediaFilter.value = next
         userPreferences?.mediaFilter = next.name
         _uiState.update { it.copy(mediaFilter = next) }
-        _scrollToTopRequest.tryEmit(Unit)
     }
 
     fun cycleSortOrder() {
@@ -252,7 +264,6 @@ class MainViewModel(
         _sortOrder.value = next
         userPreferences?.sortOrder = next.name
         _uiState.update { it.copy(sortOrder = next) }
-        _scrollToTopRequest.tryEmit(Unit)
     }
 
     fun loadBuckets() {

@@ -1,7 +1,7 @@
 package com.grepdroid.repository
 
 import com.grepdroid.data.FtsQuery
-import com.grepdroid.data.FuzzyMatcher
+import com.grepdroid.data.FuzzyQuery
 import com.grepdroid.data.MediaStoreScanner
 import com.grepdroid.data.OcrProcessor
 import com.grepdroid.data.SpeechEngine
@@ -9,8 +9,13 @@ import com.grepdroid.data.SpeechTranscriber
 import com.grepdroid.data.UserPreferences
 import com.grepdroid.data.VideoProcessor
 import com.grepdroid.data.db.ImageDao
+import com.grepdroid.data.db.ImageHit
+import com.grepdroid.data.db.MAX_SQL_IDS
 import com.grepdroid.data.db.ScannedVideo
+import com.grepdroid.data.db.ScoredImageHit
+import com.grepdroid.data.db.ScoredVideoHit
 import com.grepdroid.data.db.VideoDao
+import com.grepdroid.data.db.VideoHit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -23,7 +28,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import java.util.concurrent.atomic.AtomicInteger
-import androidx.sqlite.db.SimpleSQLiteQuery
 
 data class ScanProgress(
     val processed: Int = 0,
@@ -58,53 +62,30 @@ class ImageRepository(
     private val _isScanning = MutableStateFlow(false)
     val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
 
-    fun search(query: String) =
+    /** Every image matching [query], in no particular order. */
+    fun search(query: String): Flow<List<ImageHit>> =
         FtsQuery.sanitize(query)?.let { match ->
-            dao.search(match)
-                .catch { emit(emptyList()) }
-                .flowOn(Dispatchers.IO)
+            dao.search(match).emptyOnError().flowOn(Dispatchers.IO)
         } ?: flowOf(emptyList())
 
-    fun fuzzySearch(query: String): Flow<List<FuzzyMatcher.ScoredResult>> = flow {
-        val words = splitFuzzyWords(query)
-        if (words.isEmpty()) { emit(emptyList()); return@flow }
-        // Pre-filter in SQL so we never load the whole corpus into memory; the
-        // matcher then re-ranks the candidates with its exact scoring.
-        val candidates = dao.searchFuzzyCandidates(fuzzyLikeQuery("scanned_images", words))
-        emit(FuzzyMatcher.search(candidates, query))
-    }.flowOn(Dispatchers.IO)
+    fun fuzzySearch(query: String): Flow<List<ScoredImageHit>> = flow {
+        emit(FuzzyQuery.images(query)?.let { dao.searchFuzzy(it) }.orEmpty())
+    }.emptyOnError().flowOn(Dispatchers.IO)
 
-    fun searchVideos(query: String): Flow<List<ScannedVideo>> =
+    /** Every video matching [query], in no particular order. */
+    fun searchVideos(query: String): Flow<List<VideoHit>> =
         FtsQuery.sanitize(query)?.let { match ->
-            (videoDao?.search(match) ?: flowOf(emptyList()))
-                .catch { emit(emptyList()) }
-                .flowOn(Dispatchers.IO)
+            (videoDao?.search(match) ?: flowOf(emptyList())).emptyOnError().flowOn(Dispatchers.IO)
         } ?: flowOf(emptyList())
 
-    fun fuzzySearchVideos(query: String): Flow<List<FuzzyMatcher.ScoredVideoResult>> = flow {
-        val words = splitFuzzyWords(query)
-        val vdao = videoDao
-        if (words.isEmpty() || vdao == null) { emit(emptyList()); return@flow }
-        val candidates = vdao.searchFuzzyCandidates(fuzzyLikeQuery("scanned_videos", words, listOf("extractedText", "transcript")))
-        emit(FuzzyMatcher.searchVideos(candidates, query))
-    }.flowOn(Dispatchers.IO)
+    fun fuzzySearchVideos(query: String): Flow<List<ScoredVideoHit>> = flow {
+        emit(FuzzyQuery.videos(query)?.let { videoDao?.searchFuzzy(it) }.orEmpty())
+    }.emptyOnError().flowOn(Dispatchers.IO)
 
-    private fun splitFuzzyWords(query: String): List<String> =
-        query.lowercase().trim().split(Regex("\\s+")).filter { it.isNotBlank() }
-
-    private fun escapeLike(s: String): String =
-        s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-
-    private fun fuzzyLikeQuery(
-        table: String,
-        words: List<String>,
-        columns: List<String> = listOf("extractedText")
-    ): SimpleSQLiteQuery {
-        val clauses = words.flatMap { columns }.joinToString(" OR ") { "$it LIKE ? ESCAPE '\\'" }
-        val notEmpty = columns.joinToString(" OR ") { "$it != ''" }
-        val sql = "SELECT * FROM $table WHERE ($notEmpty) AND ($clauses)"
-        val args = words.flatMap { w -> columns.map { "%${escapeLike(w)}%" } }.toTypedArray<Any>()
-        return SimpleSQLiteQuery(sql, args)
+    /** A failed search shows no results instead of crashing the app. */
+    private fun <T> Flow<List<T>>.emptyOnError(): Flow<List<T>> = catch {
+        it.printStackTrace()
+        emit(emptyList())
     }
 
     fun getAllTracked() = dao.getAllTracked().flowOn(Dispatchers.IO)
@@ -156,6 +137,12 @@ class ImageRepository(
                     scanVideos()
                     if (userPreferences.transcribeSpeech) transcribeVideos()
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // E.g. the gallery couldn't be read. What's indexed so far stays; the
+                // next scan picks up the rest.
+                e.printStackTrace()
             } finally {
                 _isScanning.value = false
             }
@@ -164,6 +151,7 @@ class ImageRepository(
 
     private suspend fun scanImages() {
         val bucketIds = userPreferences?.selectedBucketIds?.takeIf { it.isNotEmpty() }
+        val canSeeAll = mediaStoreScanner.canSeeAllImages()
         val allImages = mediaStoreScanner.scanImages(bucketIds).first()
         val trackedImages = dao.getAllTracked().first()
         val trackedIds = trackedImages.associate { it.mediaStoreId to it.dateModified }
@@ -177,8 +165,9 @@ class ImageRepository(
         val deletedIds = trackedImages
             .map { it.mediaStoreId }
             .filter { it !in currentIds }
-        if (deletedIds.isNotEmpty()) {
-            dao.deleteByIds(deletedIds)
+        // Without full access, a missing image may just be hidden from us, not deleted.
+        if (canSeeAll) {
+            deletedIds.chunked(MAX_SQL_IDS).forEach { dao.deleteByIds(it) }
         }
 
         val totalImages = toScan.size
@@ -232,6 +221,7 @@ class ImageRepository(
         val dao = videoDao ?: return
 
         val bucketIds = userPreferences?.selectedVideoBucketIds?.takeIf { it.isNotEmpty() }
+        val canSeeAll = mediaStoreScanner.canSeeAllVideos()
         val allVideos = mediaStoreScanner.scanVideos(bucketIds).first()
         val trackedVideos = dao.getAllTracked().first()
         val trackedIds = trackedVideos.associate { it.mediaStoreId to it.dateModified }
@@ -245,8 +235,8 @@ class ImageRepository(
         val deletedIds = trackedVideos
             .map { it.mediaStoreId }
             .filter { it !in currentIds }
-        if (deletedIds.isNotEmpty()) {
-            dao.deleteByIds(deletedIds)
+        if (canSeeAll) {
+            deletedIds.chunked(MAX_SQL_IDS).forEach { dao.deleteByIds(it) }
             // Drop the cached thumbnail for each removed video so cacheDir
             // doesn't accumulate orphaned thumb_<id>.jpg files over time.
             deletedIds.forEach { processor.deleteThumbnail(it) }
@@ -386,7 +376,7 @@ class ImageRepository(
             _isScanning.value = true
             _scanProgress.value = ScanProgress()
             try {
-                val tracked = dao.getAll()
+                val tracked = dao.getThumbnails()
                 val missing = tracked.filter {
                     it.thumbnailPath.isBlank() || !java.io.File(it.thumbnailPath).exists()
                 }

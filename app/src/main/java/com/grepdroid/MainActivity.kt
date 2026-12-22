@@ -53,7 +53,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestPermissionsIfNeeded() {
-        val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val fullAccess = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             arrayOf(
                 Manifest.permission.READ_MEDIA_IMAGES,
                 Manifest.permission.READ_MEDIA_VIDEO
@@ -62,13 +62,20 @@ class MainActivity : ComponentActivity() {
             arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
         }
 
-        val allGranted = permissions.all {
+        val allGranted = fullAccess.all {
             ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED
         }
 
         if (allGranted) {
             (application as GrepdroidApp).repository.startScan()
         } else {
+            // Asking for "selected photos" access too makes Android 14+ report it as such,
+            // instead of briefly pretending the app has full access.
+            val permissions = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                fullAccess + Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+            } else {
+                fullAccess
+            }
             permissionLauncher.launch(permissions)
         }
     }
@@ -95,16 +102,6 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(selectedVideoId) {
             if (selectedVideoId != null) {
                 selectedVideo = app.repository.getScannedVideo(selectedVideoId!!)
-            }
-        }
-
-        // Scroll to top only when the user explicitly changes search/filter/sort (via VM events).
-        // Never on back navigation from detail screens, so the hoisted gridState preserves position.
-        LaunchedEffect(Unit) {
-            viewModel.scrollToTopRequest.collect {
-                if (currentRoute == getScreenRoute(Screen.Search)) {
-                    gridState.scrollToItem(0)
-                }
             }
         }
 

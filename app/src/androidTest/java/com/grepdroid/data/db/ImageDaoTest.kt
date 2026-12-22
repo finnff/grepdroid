@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import com.grepdroid.data.FtsQuery
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import org.junit.After
@@ -77,7 +78,7 @@ class ImageDaoTest {
         dao.upsert(image1)
         dao.upsert(image2)
 
-        val results = dao.search("Hello").first()
+        val results = dao.search(FtsQuery.sanitize("Hello")!!).first()
 
         assertEquals(1, results.size)
         assertEquals(1L, results[0].mediaStoreId)
@@ -97,10 +98,10 @@ class ImageDaoTest {
         dao.upsert(image)
 
         // Test prefix matching
-        val results = dao.search("Hell").first()
+        val results = dao.search(FtsQuery.sanitize("Hell")!!).first()
 
         assertEquals(1, results.size)
-        assertEquals("Hello World", results[0].extractedText)
+        assertEquals(1L, results[0].mediaStoreId)
     }
 
     @Test
@@ -209,7 +210,7 @@ class ImageDaoTest {
         dao.upsert(image)
 
         // Search for original text
-        var results = dao.search("Original").first()
+        var results = dao.search(FtsQuery.sanitize("Original")!!).first()
         assertEquals(1, results.size)
 
         // Update the text
@@ -217,11 +218,11 @@ class ImageDaoTest {
         dao.upsert(updatedImage)
 
         // Original search should return nothing
-        results = dao.search("Original").first()
+        results = dao.search(FtsQuery.sanitize("Original")!!).first()
         assertEquals(0, results.size)
 
         // New text should be found
-        results = dao.search("Updated").first()
+        results = dao.search(FtsQuery.sanitize("Updated")!!).first()
         assertEquals(1, results.size)
     }
 }

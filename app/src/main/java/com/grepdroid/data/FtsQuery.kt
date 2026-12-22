@@ -1,24 +1,23 @@
 package com.grepdroid.data
 
 /**
- * Sanitizes free-text input for SQLite FTS4 `MATCH` queries.
+ * Turns free-text input into a safe SQLite FTS4 `MATCH` expression.
  *
- * Raw user input breaks FTS4 because several characters are query syntax
- * (`"`, `*`, `(`, `)`, `:`, a leading `-`, ...). The smallest mistyped term
- * raises "malformed MATCH expression" as a [android.database.sqlite.SQLiteException],
- * which — coming from inside a Room Flow — kills the search pipeline until the
- * query changes again.
+ * Several characters are query syntax (`"`, `*`, `(`, `:`, a leading `-`, ...), as are the
+ * words OR and NEAR, and a mistyped one raises "malformed MATCH expression". Every word is
+ * therefore quoted, which leaves only `"`, `*` and `^` to remove.
  *
- * Room's default `simple` tokenizer treats any character that is not a Unicode
- * letter or digit as a token separator, so non-alphanumeric characters carry no
- * search value anyway. We therefore keep only letters/digits per token and
- * append a trailing `*` to the final token so partial typing still prefix-matches.
+ * Quoting also makes punctuation work. The index splits text at punctuation, so `don't` is
+ * stored as `don` + `t`; a quoted word is split the same way and matches those parts next
+ * to each other. The last word gets a trailing `*` so partial typing still matches.
  *
- *   "hello world"  ->  hello world*
- *   don't          ->  dont*
- *   a*b (c)        ->  ab c*
+ *   hello world  ->  "hello" "world*"
+ *   don't        ->  "don't*"
+ *   a*b (c)      ->  "a b" "(c*"
  */
 object FtsQuery {
+
+    private val SYNTAX = "[\"*^]".toRegex()
 
     /**
      * Returns an injection-safe FTS4 MATCH expression for [query], or null when
@@ -26,14 +25,16 @@ object FtsQuery {
      * rather than run a meaningless MATCH).
      */
     fun sanitize(query: String): String? {
-        val tokens = query
+        val words = query
             .split("\\s+".toRegex())
-            .mapNotNull { raw -> raw.filter { it.isLetterOrDigit() }.takeIf { it.isNotEmpty() } }
+            .map { it.replace(SYNTAX, " ") }
+            .filter { word -> word.any { it.isLetterOrDigit() } }
 
-        if (tokens.isEmpty()) return null
+        if (words.isEmpty()) return null
 
-        return tokens.mapIndexed { index, token ->
-            if (index == tokens.lastIndex) "$token*" else token
+        return words.mapIndexed { index, word ->
+            // The star only works directly after a letter or digit.
+            if (index == words.lastIndex) "\"${word.trimEnd { !it.isLetterOrDigit() }}*\"" else "\"$word\""
         }.joinToString(" ")
     }
 }

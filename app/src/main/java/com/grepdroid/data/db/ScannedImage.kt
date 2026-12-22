@@ -13,7 +13,8 @@ data class ScannedImage(
     val scannedAt: Long
 )
 
-@Fts4(contentEntity = ScannedImage::class)
+// unicode61 ignores accents and the case of every letter, not just A-Z.
+@Fts4(contentEntity = ScannedImage::class, tokenizer = FtsOptions.TOKENIZER_UNICODE61)
 @Entity(tableName = "scanned_images_fts")
 data class ScannedImageFts(
     val extractedText: String
@@ -46,7 +47,7 @@ data class ScannedVideo(
     }
 }
 
-@Fts4(contentEntity = ScannedVideo::class)
+@Fts4(contentEntity = ScannedVideo::class, tokenizer = FtsOptions.TOKENIZER_UNICODE61)
 @Entity(tableName = "scanned_videos_fts")
 data class ScannedVideoFts(
     val extractedText: String,

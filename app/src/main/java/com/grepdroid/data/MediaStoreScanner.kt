@@ -1,12 +1,16 @@
 package com.grepdroid.data
 
+import android.Manifest
 import android.content.ContentUris
 import android.content.Context
+import android.content.pm.PackageManager
+import android.database.Cursor
 import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import java.io.IOException
 
 class MediaStoreScanner(private val context: Context) {
 
@@ -24,6 +28,33 @@ class MediaStoreScanner(private val context: Context) {
             append("${MediaStore.MediaColumns.IS_TRASHED} = 0")
         }
     }
+
+    /**
+     * True when a scan sees every image on the phone, so an indexed image missing from it
+     * was really deleted. False without permission, when the user shared only some photos
+     * (Android 14+), or when the media library is empty, e.g. while it's being rebuilt.
+     */
+    fun canSeeAllImages(): Boolean =
+        hasReadPermission(Manifest.permission.READ_MEDIA_IMAGES) &&
+            hasAny(MediaStore.Images.Media.EXTERNAL_CONTENT_URI)
+
+    /** See [canSeeAllImages]. */
+    fun canSeeAllVideos(): Boolean =
+        hasReadPermission(Manifest.permission.READ_MEDIA_VIDEO) &&
+            hasAny(MediaStore.Video.Media.EXTERNAL_CONTENT_URI)
+
+    private fun hasReadPermission(mediaPermission: String): Boolean {
+        val permission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) mediaPermission
+        else Manifest.permission.READ_EXTERNAL_STORAGE
+        return context.checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun hasAny(collection: Uri): Boolean =
+        context.contentResolver.query(collection, arrayOf(MediaStore.MediaColumns._ID), null, null, null)
+            ?.use { it.moveToFirst() } ?: false
+
+    /** A failed query must not look like an empty gallery. */
+    private fun Cursor?.orThrow(): Cursor = this ?: throw IOException("Couldn't read the media library")
 
     data class ImageBucket(val bucketId: Long, val bucketName: String, val imageCount: Int)
 
@@ -101,14 +132,14 @@ class MediaStoreScanner(private val context: Context) {
             selection,
             selectionArgs,
             sortOrder
-        )?.use { cursor ->
+        ).orThrow().use { cursor ->
             val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
             val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
             val dateColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
 
             while (cursor.moveToNext()) {
                 val id = cursor.getLong(idColumn)
-                val name = cursor.getString(nameColumn)
+                val name = cursor.getString(nameColumn) ?: "Unknown"
                 val dateModified = cursor.getLong(dateColumn)
 
                 images.add(
@@ -221,7 +252,7 @@ class MediaStoreScanner(private val context: Context) {
             selection,
             selectionArgs,
             sortOrder
-        )?.use { cursor ->
+        ).orThrow().use { cursor ->
             val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
             val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
             val dateColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_MODIFIED)

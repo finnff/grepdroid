@@ -9,11 +9,15 @@ data class TrackedImage(
     val dateModified: Long
 )
 
+/** Before Android 12, SQLite accepts at most 999 values in one statement. */
+const val MAX_SQL_IDS = 900
+
 @Dao
 interface ImageDao {
     
-    @Query("SELECT scanned_images.* FROM scanned_images JOIN scanned_images_fts ON scanned_images.rowid = scanned_images_fts.rowid WHERE scanned_images_fts MATCH :query || '*' LIMIT 50")
-    fun search(query: String): Flow<List<ScannedImage>>
+    /** Every match, unordered. [match] must come from [com.grepdroid.data.FtsQuery]. */
+    @Query("SELECT mediaStoreId, contentUri, displayName, dateModified FROM scanned_images WHERE mediaStoreId IN (SELECT rowid FROM scanned_images_fts WHERE scanned_images_fts MATCH :match)")
+    fun search(match: String): Flow<List<ImageHit>>
     
     @Query("SELECT mediaStoreId, dateModified FROM scanned_images")
     fun getAllTracked(): Flow<List<TrackedImage>>
@@ -21,6 +25,7 @@ interface ImageDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(image: ScannedImage)
     
+    /** At most [MAX_SQL_IDS] ids at a time. */
     @Query("DELETE FROM scanned_images WHERE mediaStoreId IN (:ids)")
     suspend fun deleteByIds(ids: List<Long>)
 
@@ -30,8 +35,9 @@ interface ImageDao {
     @Query("SELECT * FROM scanned_images WHERE mediaStoreId = :mediaStoreId")
     suspend fun getById(mediaStoreId: Long): ScannedImage?
 
+    /** Every match, unordered. [query] must come from [com.grepdroid.data.FuzzyQuery]. */
     @RawQuery
-    suspend fun searchFuzzyCandidates(query: SupportSQLiteQuery): List<ScannedImage>
+    suspend fun searchFuzzy(query: SupportSQLiteQuery): List<ScoredImageHit>
 
     @Query("SELECT COUNT(*) FROM scanned_images")
     fun getTotalCount(): Flow<Int>

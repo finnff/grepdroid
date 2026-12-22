@@ -14,7 +14,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ScannedVideo::class,
         ScannedVideoFts::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class GrepdroidDatabase : RoomDatabase() {
@@ -77,6 +77,30 @@ abstract class GrepdroidDatabase : RoomDatabase() {
             }
         }
 
+        /**
+         * Re-creates both FTS tables with the unicode61 tokenizer, so accents and the case
+         * of non-English letters no longer matter. 'rebuild' re-reads the text already
+         * stored, so nothing is scanned again.
+         */
+        private val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                for ((table, columns) in listOf(
+                    "scanned_images" to "`extractedText` TEXT NOT NULL",
+                    "scanned_videos" to "`extractedText` TEXT NOT NULL, `transcript` TEXT NOT NULL"
+                )) {
+                    val fts = "${table}_fts"
+                    for (suffix in listOf("BEFORE_UPDATE", "BEFORE_DELETE", "AFTER_UPDATE", "AFTER_INSERT")) {
+                        db.execSQL("DROP TRIGGER IF EXISTS room_fts_content_sync_${fts}_$suffix")
+                    }
+                    db.execSQL("DROP TABLE IF EXISTS `$fts`")
+                    db.execSQL("CREATE VIRTUAL TABLE IF NOT EXISTS `$fts` USING FTS4($columns, tokenize=unicode61, content=`$table`)")
+                    db.execSQL("INSERT INTO `$fts`(`$fts`) VALUES('rebuild')")
+                }
+            }
+        }
+
+        internal val MIGRATIONS = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+
         fun getInstance(context: Context): GrepdroidDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -84,7 +108,7 @@ abstract class GrepdroidDatabase : RoomDatabase() {
                     GrepdroidDatabase::class.java,
                     "grepdroid_database"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(*MIGRATIONS)
                     .build()
                 INSTANCE = instance
                 instance
