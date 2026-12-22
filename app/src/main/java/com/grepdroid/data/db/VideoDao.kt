@@ -71,7 +71,7 @@ interface VideoDao {
             transcriptSegmentsJson = readInChunks { transcriptSegmentsChunk(mediaStoreId, it, TEXT_CHUNK) }
         )
 
-    @Query("SELECT mediaStoreId, contentUri, displayName, durationMs, dateModified, '' AS extractedText, '' AS frameTimestampsJson, thumbnailPath, scannedAt, '' AS transcript, '' AS transcriptSegmentsJson, transcribedAt FROM scanned_videos WHERE mediaStoreId = :mediaStoreId")
+    @Query("SELECT mediaStoreId, contentUri, displayName, durationMs, dateModified, '' AS extractedText, '' AS frameTimestampsJson, thumbnailPath, scannedAt, '' AS transcript, '' AS transcriptSegmentsJson, transcribedAt, ocrVersion FROM scanned_videos WHERE mediaStoreId = :mediaStoreId")
     suspend fun getWithoutText(mediaStoreId: Long): ScannedVideo?
 
     @Query("SELECT substr(extractedText, :start, :count) FROM scanned_videos WHERE mediaStoreId = :mediaStoreId")
@@ -85,6 +85,13 @@ interface VideoDao {
 
     @Query("SELECT substr(transcriptSegmentsJson, :start, :count) FROM scanned_videos WHERE mediaStoreId = :mediaStoreId")
     suspend fun transcriptSegmentsChunk(mediaStoreId: Long, start: Int, count: Int): String
+
+    @Query("SELECT mediaStoreId, contentUri, dateModified FROM scanned_videos WHERE ocrVersion < :version ORDER BY dateModified DESC")
+    suspend fun getOutdated(version: Int): List<OutdatedItem>
+
+    /** Leaves the transcript alone. Does nothing if the video was indexed again with another [dateModified] in the meantime. */
+    @Query("UPDATE scanned_videos SET extractedText = :text, frameTimestampsJson = :framesJson, scannedAt = :scannedAt, ocrVersion = :version WHERE mediaStoreId = :mediaStoreId AND dateModified = :dateModified")
+    suspend fun updateText(mediaStoreId: Long, dateModified: Long, text: String, framesJson: String, scannedAt: Long, version: Int)
 
     @Query("SELECT mediaStoreId, contentUri FROM scanned_videos WHERE transcribedAt = 0 ORDER BY dateModified DESC")
     suspend fun getUntranscribed(): List<UntranscribedVideo>

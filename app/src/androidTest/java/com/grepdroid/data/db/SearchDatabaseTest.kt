@@ -122,6 +122,26 @@ class SearchDatabaseTest {
     }
 
     @Test
+    fun rereadTextReplacesTheOldTextOnly() = runTest {
+        addImage(1, "old")
+        addVideo(2, "old", transcript = "spoken")
+        assertEquals(listOf(1L), db.imageDao().getOutdated(OCR_VERSION).map { it.mediaStoreId })
+        assertEquals(listOf(2L), db.videoDao().getOutdated(OCR_VERSION).map { it.mediaStoreId })
+
+        // The file changed and was indexed again while the old version was being read.
+        db.imageDao().updateText(1, 999, "stale", 5, OCR_VERSION)
+        assertEquals(setOf(1L), images("old"))
+
+        db.imageDao().updateText(1, 1, "better", 5, OCR_VERSION)
+        db.videoDao().updateText(2, 2, "better", "[]", 5, OCR_VERSION)
+        assertEquals(emptySet<Long>(), images("old") + videos("old"))
+        assertEquals(setOf(1L), images("better"))
+        assertEquals(setOf(2L), videos("better"))
+        assertEquals(setOf(2L), videos("spoken"))
+        assertEquals(0, db.imageDao().getOutdated(OCR_VERSION).size + db.videoDao().getOutdated(OCR_VERSION).size)
+    }
+
+    @Test
     fun largestDeleteBatchIsAccepted() = runTest {
         addImage(1, "a")
         db.imageDao().deleteByIds((1L..MAX_SQL_IDS).toList())
@@ -130,7 +150,7 @@ class SearchDatabaseTest {
 
     @Test
     fun upgradingKeepsEverythingAndRebuildsTheIndex() = runTest {
-        for (oldVersion in 2..3) {
+        for (oldVersion in 2..4) {
             val name = "upgrade-test-$oldVersion"
             context.deleteDatabase(name)
             createOldDatabase(name, oldVersion)
@@ -141,6 +161,8 @@ class SearchDatabaseTest {
                 // Room also checks the migrated tables against the current entities here.
                 fun match(query: String) = FtsQuery.sanitize(query)!!
                 assertEquals("CAFÉ don't", upgraded.imageDao().getById(1)!!.extractedText)
+                assertEquals(listOf(1L), upgraded.imageDao().getOutdated(OCR_VERSION).map { it.mediaStoreId })
+                assertEquals(listOf(2L), upgraded.videoDao().getOutdated(OCR_VERSION).map { it.mediaStoreId })
                 for (query in listOf("cafe", "don't")) {
                     assertEquals(listOf(1L), upgraded.imageDao().search(match(query)).first().map { it.mediaStoreId })
                     assertEquals(listOf(2L), upgraded.videoDao().search(match(query)).first().map { it.mediaStoreId })
@@ -156,18 +178,19 @@ class SearchDatabaseTest {
         }
     }
 
-    /** The tables exactly as released versions 2 and 3 of the database created them. */
+    /** The tables exactly as versions 2, 3 and 4 of the database created them. */
     private fun createOldDatabase(name: String, version: Int) {
         val file = context.getDatabasePath(name).apply { parentFile!!.mkdirs() }
         SQLiteDatabase.openOrCreateDatabase(file, null).use { old ->
             val speech = version >= 3
+            val tokenizer = if (version >= 4) "tokenize=unicode61, " else ""
             old.execSQL("CREATE TABLE `scanned_images` (`mediaStoreId` INTEGER NOT NULL, `contentUri` TEXT NOT NULL, `displayName` TEXT NOT NULL, `dateModified` INTEGER NOT NULL, `extractedText` TEXT NOT NULL, `scannedAt` INTEGER NOT NULL, PRIMARY KEY(`mediaStoreId`))")
-            old.execSQL("CREATE VIRTUAL TABLE `scanned_images_fts` USING FTS4(`extractedText` TEXT NOT NULL, content=`scanned_images`)")
+            old.execSQL("CREATE VIRTUAL TABLE `scanned_images_fts` USING FTS4(`extractedText` TEXT NOT NULL, ${tokenizer}content=`scanned_images`)")
             old.execSQL("CREATE TABLE `scanned_videos` (`mediaStoreId` INTEGER NOT NULL, `contentUri` TEXT NOT NULL, `displayName` TEXT NOT NULL, `durationMs` INTEGER NOT NULL, `dateModified` INTEGER NOT NULL, `extractedText` TEXT NOT NULL, `frameTimestampsJson` TEXT NOT NULL, `thumbnailPath` TEXT NOT NULL, `scannedAt` INTEGER NOT NULL, " +
                 (if (speech) "`transcript` TEXT NOT NULL DEFAULT '', `transcriptSegmentsJson` TEXT NOT NULL DEFAULT '', `transcribedAt` INTEGER NOT NULL DEFAULT 0, " else "") +
                 "PRIMARY KEY(`mediaStoreId`))")
             old.execSQL("CREATE VIRTUAL TABLE `scanned_videos_fts` USING FTS4(`extractedText` TEXT NOT NULL, " +
-                (if (speech) "`transcript` TEXT NOT NULL, " else "") + "content=`scanned_videos`)")
+                (if (speech) "`transcript` TEXT NOT NULL, " else "") + "${tokenizer}content=`scanned_videos`)")
             for (table in listOf("scanned_images", "scanned_videos")) {
                 val columns = if (speech && table == "scanned_videos") listOf("extractedText", "transcript") else listOf("extractedText")
                 val names = columns.joinToString { "`$it`" }

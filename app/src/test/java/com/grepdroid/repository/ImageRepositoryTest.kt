@@ -7,13 +7,17 @@ import com.grepdroid.data.UserPreferences
 import com.grepdroid.data.VideoProcessor
 import com.grepdroid.data.db.ImageDao
 import com.grepdroid.data.db.ImageHit
+import com.grepdroid.data.db.OCR_VERSION
+import com.grepdroid.data.db.OutdatedItem
 import com.grepdroid.data.db.ScannedImage
+import com.grepdroid.data.db.ScannedVideo
 import com.grepdroid.data.db.TrackedImage
 import com.grepdroid.data.db.TrackedVideo
 import com.grepdroid.data.db.VideoDao
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -21,10 +25,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Test
 import org.mockito.kotlin.any
 import org.mockito.kotlin.argumentCaptor
 import org.mockito.kotlin.atLeast
+import org.mockito.kotlin.eq
+import org.mockito.kotlin.inOrder
 import org.mockito.kotlin.mock
 import org.mockito.kotlin.never
 import org.mockito.kotlin.verify
@@ -38,6 +45,13 @@ class ImageRepositoryTest {
     private val mockOcrProcessor: OcrProcessor = mock()
     private val mockVideoDao: VideoDao = mock()
     private val mockVideoProcessor: VideoProcessor = mock()
+
+    @Before
+    fun nothingToReread() = runBlocking {
+        whenever(mockDao.getOutdated(any())).thenReturn(emptyList())
+        whenever(mockVideoDao.getOutdated(any())).thenReturn(emptyList())
+        Unit
+    }
 
     @Test
     fun `detects new images - should scan when no tracked images exist`() {
@@ -316,6 +330,108 @@ class ImageRepositoryTest {
             verify(mockDao, atLeast(1)).deleteByIds(batches.capture())
             assertTrue(batches.allValues.all { it.size <= 999 })
             assertEquals(gone, batches.allValues.flatten())
+        }
+    }
+
+    @Test
+    fun `an image that can't be read is not stored, so the next scan retries it`() {
+        val testDispatcher = StandardTestDispatcher()
+        runTest(testDispatcher) {
+            whenever(mockMediaStoreScanner.scanImages()).thenReturn(
+                flowOf(listOf(MediaStoreScanner.ImageItem(1L, "a.jpg", 1000L, "content://1")))
+            )
+            whenever(mockDao.getAllTracked()).thenReturn(flowOf(emptyList()))
+            whenever(mockOcrProcessor.extractTextFromUri(any())).thenReturn(null, "text")
+
+            val repo = ImageRepository(mockDao, mockMediaStoreScanner, mockOcrProcessor, dispatcher = testDispatcher)
+            repo.startScan()
+            advanceUntilIdle()
+            verify(mockDao, never()).upsert(any())
+
+            repo.startScan()
+            advanceUntilIdle()
+            val stored = argumentCaptor<ScannedImage>()
+            verify(mockDao).upsert(stored.capture())
+            assertEquals("text", stored.firstValue.extractedText)
+            assertEquals(OCR_VERSION, stored.firstValue.ocrVersion)
+        }
+    }
+
+    @Test
+    fun `older entries are read again after new files, keeping the old text when that fails`() {
+        val testDispatcher = StandardTestDispatcher()
+        runTest(testDispatcher) {
+            val mockPrefs = mock<UserPreferences>()
+            whenever(mockPrefs.indexVideos).thenReturn(true)
+            whenever(mockMediaStoreScanner.scanImages()).thenReturn(
+                flowOf(listOf(MediaStoreScanner.ImageItem(3L, "new.jpg", 3000L, "content://3")))
+            )
+            whenever(mockMediaStoreScanner.scanVideos()).thenReturn(flowOf(emptyList()))
+            whenever(mockDao.getAllTracked()).thenReturn(flowOf(emptyList()))
+            whenever(mockVideoDao.getAllTracked()).thenReturn(flowOf(emptyList()))
+            whenever(mockDao.getOutdated(OCR_VERSION)).thenReturn(
+                listOf(OutdatedItem(1L, "content://1", 1000L), OutdatedItem(2L, "content://2", 2000L))
+            )
+            whenever(mockVideoDao.getOutdated(OCR_VERSION)).thenReturn(listOf(OutdatedItem(4L, "content://4", 4000L)))
+            whenever(mockOcrProcessor.extractTextFromUri("content://1")).thenReturn("better")
+            whenever(mockOcrProcessor.extractTextFromUri("content://2")).thenReturn(null)
+            whenever(mockOcrProcessor.extractTextFromUri("content://3")).thenReturn("new")
+            // Mocked, because unit tests have no real org.json to build framesJson with.
+            val reread = mock<ProcessedVideo>()
+            whenever(reread.concatenatedText).thenReturn("better video")
+            whenever(reread.framesJson).thenReturn("[]")
+            whenever(reread.textWasRead).thenReturn(true)
+            whenever(mockVideoProcessor.process(any(), any())).thenReturn(reread)
+
+            val repo = ImageRepository(
+                mockDao, mockMediaStoreScanner, mockOcrProcessor, mockPrefs,
+                dispatcher = testDispatcher, videoDao = mockVideoDao, videoProcessor = mockVideoProcessor
+            )
+            repo.startScan()
+            advanceUntilIdle()
+
+            inOrder(mockDao, mockVideoDao) {
+                verify(mockDao).upsert(any())
+                verify(mockDao).updateText(eq(1L), eq(1000L), eq("better"), any(), eq(OCR_VERSION))
+                verify(mockVideoDao).updateText(eq(4L), eq(4000L), eq("better video"), eq("[]"), any(), eq(OCR_VERSION))
+            }
+            verify(mockDao, never()).updateText(eq(2L), any(), any(), any(), any())
+            verify(mockVideoDao, never()).upsert(any())
+            assertFalse(repo.isScanning.value)
+        }
+    }
+
+    @Test
+    fun `a video that can't be decoded is indexed without counting its text as read`() {
+        val testDispatcher = StandardTestDispatcher()
+        runTest(testDispatcher) {
+            val mockPrefs = mock<UserPreferences>()
+            whenever(mockPrefs.indexVideos).thenReturn(true)
+            whenever(mockMediaStoreScanner.scanImages()).thenReturn(flowOf(emptyList()))
+            whenever(mockDao.getAllTracked()).thenReturn(flowOf(emptyList()))
+            whenever(mockMediaStoreScanner.scanVideos()).thenReturn(
+                flowOf(listOf(MediaStoreScanner.VideoItem(1L, "a.mp4", 1000L, "content://1", 1000L)))
+            )
+            whenever(mockVideoDao.getAllTracked()).thenReturn(flowOf(emptyList()))
+            whenever(mockVideoDao.getOutdated(any())).thenReturn(listOf(OutdatedItem(1L, "content://1", 1000L)))
+            val undecodable = mock<ProcessedVideo>()
+            whenever(undecodable.concatenatedText).thenReturn("")
+            whenever(undecodable.framesJson).thenReturn("[]")
+            whenever(undecodable.thumbnailPath).thenReturn("")
+            whenever(undecodable.textWasRead).thenReturn(false)
+            whenever(mockVideoProcessor.process(any(), any())).thenReturn(undecodable)
+
+            val repo = ImageRepository(
+                mockDao, mockMediaStoreScanner, mockOcrProcessor, mockPrefs,
+                dispatcher = testDispatcher, videoDao = mockVideoDao, videoProcessor = mockVideoProcessor
+            )
+            repo.startScan()
+            advanceUntilIdle()
+
+            val stored = argumentCaptor<ScannedVideo>()
+            verify(mockVideoDao).upsert(stored.capture())
+            assertEquals(0, stored.firstValue.ocrVersion)
+            verify(mockVideoDao, never()).updateText(any(), any(), any(), any(), any(), any())
         }
     }
 }

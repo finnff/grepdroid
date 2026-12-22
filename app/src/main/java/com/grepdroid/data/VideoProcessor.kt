@@ -4,7 +4,11 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
+import com.google.mlkit.vision.common.InputImage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -16,7 +20,9 @@ data class FrameOcr(val timestampMs: Long, val text: String)
 data class ProcessedVideo(
     val durationMs: Long,
     val frames: List<FrameOcr>,
-    val thumbnailPath: String
+    val thumbnailPath: String,
+    /** False when the picture couldn't be decoded, so whether there's text is unknown. */
+    val textWasRead: Boolean = true
 ) {
     val concatenatedText: String get() = frames.joinToString("\n") { it.text }.trim()
 
@@ -48,31 +54,21 @@ class VideoProcessor(
 
                 if (durationMs <= 0L) return@withContext null
 
-                val frames = mutableListOf<FrameOcr>()
-                var thumbnailBitmap: Bitmap? = null
+                val texts = readFrames(retriever, contentUri, durationMs)
+                val frames = fillGaps(texts, durationMs, frameIntervalMs)
 
-                var timeMs = 0L
-                while (timeMs < durationMs) {
-                    val bitmap = retrieveScaledFrame(retriever, timeMs * 1000L)
-                    if (bitmap != null) {
-                        if (thumbnailBitmap == null) {
-                            thumbnailBitmap = bitmap.copy(bitmap.config ?: Bitmap.Config.ARGB_8888, false)
-                        }
-                        val text = ocrProcessor.extractTextFromBitmap(bitmap, recycleAfter = false)
-                        frames.add(FrameOcr(timeMs, text))
-                        bitmap.recycle()
-                    }
-                    timeMs += frameIntervalMs
-                }
-
-                val thumbPath = thumbnailBitmap?.let { saveThumbnail(it, mediaStoreId) } ?: ""
-                thumbnailBitmap?.recycle()
+                val thumbnail = retrieveScaledFrame(retriever, 0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                val thumbPath = thumbnail?.let { saveThumbnail(it, mediaStoreId) } ?: ""
+                thumbnail?.recycle()
 
                 ProcessedVideo(
                     durationMs = durationMs,
                     frames = frames,
-                    thumbnailPath = thumbPath
+                    thumbnailPath = thumbPath,
+                    textWasRead = texts.isNotEmpty()
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 e.printStackTrace()
                 null
@@ -84,17 +80,52 @@ class VideoProcessor(
             }
         }
 
-    private fun retrieveScaledFrame(retriever: MediaMetadataRetriever, timeUs: Long): Bitmap? {
+    /** What each frame says, by time. Empty when none could be read. */
+    private suspend fun readFrames(
+        retriever: MediaMetadataRetriever,
+        contentUri: String,
+        durationMs: Long
+    ): Map<Long, String> {
+        val texts = mutableMapOf<Long, String>()
+        try {
+            VideoFrames.read(context, contentUri, frameIntervalMs) { timeMs, image, rotation ->
+                ocrProcessor.extractText(InputImage.fromMediaImage(image, rotation))?.let { texts[timeMs] = it }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Slower, but handles more formats, e.g. 10-bit HDR.
+            e.printStackTrace()
+            texts.clear()
+            for (timeMs in 0 until durationMs step frameIntervalMs) {
+                currentCoroutineContext().ensureActive()
+                val bitmap = retrieveScaledFrame(retriever, timeMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                if (bitmap == null) {
+                    // Don't try every second of a long video this phone can't decode.
+                    if (texts.isEmpty() && timeMs >= 2 * frameIntervalMs) break
+                    continue
+                }
+                try {
+                    ocrProcessor.extractText(InputImage.fromBitmap(bitmap, 0))?.let { texts[timeMs] = it }
+                } finally {
+                    bitmap.recycle()
+                }
+            }
+        }
+        return texts
+    }
+
+    private fun retrieveScaledFrame(retriever: MediaMetadataRetriever, timeUs: Long, option: Int): Bitmap? {
         return try {
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
                 retriever.getScaledFrameAtTime(
                     timeUs,
-                    MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                    option,
                     maxFrameDimension,
                     maxFrameDimension
-                ) ?: retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ) ?: retriever.getFrameAtTime(timeUs, option)
             } else {
-                retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                retriever.getFrameAtTime(timeUs, option)
             }
         } catch (e: Exception) {
             e.printStackTrace()
@@ -136,7 +167,7 @@ class VideoProcessor(
                     MediaMetadataRetriever.METADATA_KEY_DURATION
                 )?.toLongOrNull() ?: 0L
                 val timeUs = if (durationMs > 0L) durationMs * 100L else 0L
-                val bitmap = retrieveScaledFrame(retriever, timeUs) ?: return@withContext null
+                val bitmap = retrieveScaledFrame(retriever, timeUs, MediaMetadataRetriever.OPTION_CLOSEST_SYNC) ?: return@withContext null
                 val path = saveThumbnail(bitmap, mediaStoreId)
                 bitmap.recycle()
                 path.takeIf { it.isNotBlank() }
@@ -154,6 +185,15 @@ class VideoProcessor(
     companion object {
         /** Gap between OCR'd frames; also how long each search hit is assumed to stay on screen. */
         const val DEFAULT_FRAME_INTERVAL_MS = 1000L
+
+        /** One entry per interval; where nothing new was read, the last text is still on screen. */
+        internal fun fillGaps(texts: Map<Long, String>, durationMs: Long, intervalMs: Long): List<FrameOcr> {
+            var current = ""
+            return (0 until durationMs step intervalMs).map { timeMs ->
+                texts[timeMs]?.let { current = it }
+                FrameOcr(timeMs, current)
+            }
+        }
 
         fun parseFrames(framesJson: String): List<FrameOcr> {
             if (framesJson.isBlank()) return emptyList()

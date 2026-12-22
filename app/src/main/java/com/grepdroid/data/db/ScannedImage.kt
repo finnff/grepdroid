@@ -2,6 +2,12 @@ package com.grepdroid.data.db
 
 import androidx.room.*
 
+/**
+ * Raise this when text recognition starts finding clearly more, to have everything already
+ * indexed read again. The old text stays searchable until it's replaced.
+ */
+const val OCR_VERSION = 1
+
 @Entity(tableName = "scanned_images")
 data class ScannedImage(
     @PrimaryKey
@@ -10,7 +16,10 @@ data class ScannedImage(
     val displayName: String,
     val dateModified: Long,
     val extractedText: String,
-    val scannedAt: Long
+    val scannedAt: Long,
+    /** The [OCR_VERSION] that read the text. */
+    @ColumnInfo(defaultValue = "0")
+    val ocrVersion: Int = 0
 )
 
 // unicode61 ignores accents and the case of every letter, not just A-Z.
@@ -40,7 +49,10 @@ data class ScannedVideo(
     val transcriptSegmentsJson: String = "",
     /** 0 = not transcribed yet, [TRANSCRIBE_FAILED] = audio couldn't be read, otherwise when it was done. */
     @ColumnInfo(defaultValue = "0")
-    val transcribedAt: Long = 0
+    val transcribedAt: Long = 0,
+    /** The [OCR_VERSION] that read the text. */
+    @ColumnInfo(defaultValue = "0")
+    val ocrVersion: Int = 0
 ) {
     companion object {
         const val TRANSCRIBE_FAILED = -1L

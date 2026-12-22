@@ -35,7 +35,7 @@ Android app that OCR-scans your photo gallery **and your videos** and lets you s
 - Kotlin 2.3, Jetpack Compose, Material 3
 - Room (SQLite FTS4) with non-destructive migrations
 - ML Kit Text Recognition (on-device)
-- `MediaMetadataRetriever` for video frame extraction
+- `MediaCodec` for reading video frames in one pass, with `MediaMetadataRetriever` as fallback and for thumbnails
 - [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) for speech: Silero VAD to find speech, NVIDIA Parakeet TDT 0.6B v3 (int8) to transcribe it; audio decoded with `MediaCodec`
 - Media3 ExoPlayer + `media3-ui-compose` for in-app playback
 - Coil 3 for image loading

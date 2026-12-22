@@ -11,6 +11,8 @@ import com.grepdroid.data.VideoProcessor
 import com.grepdroid.data.db.ImageDao
 import com.grepdroid.data.db.ImageHit
 import com.grepdroid.data.db.MAX_SQL_IDS
+import com.grepdroid.data.db.OCR_VERSION
+import com.grepdroid.data.db.OutdatedItem
 import com.grepdroid.data.db.ScannedVideo
 import com.grepdroid.data.db.ScoredImageHit
 import com.grepdroid.data.db.ScoredVideoHit
@@ -137,6 +139,9 @@ class ImageRepository(
                     scanVideos()
                     if (userPreferences.transcribeSpeech) transcribeVideos()
                 }
+                // Last, because it can take hours and new files shouldn't have to wait for it.
+                rereadImages()
+                if (userPreferences?.indexVideos == true) rereadVideos()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -185,18 +190,20 @@ class ImageRepository(
             for (image in toScan) {
                 launch {
                     scanSemaphore.withPermit {
-                        val text = ocrProcessor.extractTextFromUri(image.contentUri)
-
-                        dao.upsert(
-                            com.grepdroid.data.db.ScannedImage(
-                                mediaStoreId = image.mediaStoreId,
-                                contentUri = image.contentUri,
-                                displayName = image.displayName,
-                                dateModified = image.dateModified,
-                                extractedText = text,
-                                scannedAt = System.currentTimeMillis()
+                        // An image that couldn't be read isn't stored, so the next scan retries it.
+                        ocrProcessor.extractTextFromUri(image.contentUri)?.let { text ->
+                            dao.upsert(
+                                com.grepdroid.data.db.ScannedImage(
+                                    mediaStoreId = image.mediaStoreId,
+                                    contentUri = image.contentUri,
+                                    displayName = image.displayName,
+                                    dateModified = image.dateModified,
+                                    extractedText = text,
+                                    scannedAt = System.currentTimeMillis(),
+                                    ocrVersion = OCR_VERSION
+                                )
                             )
-                        )
+                        }
 
                         val count = processed.incrementAndGet()
                         val elapsedMs = System.currentTimeMillis() - scanStartTime
@@ -266,7 +273,10 @@ class ImageRepository(
                                     extractedText = result.concatenatedText,
                                     frameTimestampsJson = result.framesJson,
                                     thumbnailPath = result.thumbnailPath,
-                                    scannedAt = System.currentTimeMillis()
+                                    scannedAt = System.currentTimeMillis(),
+                                    // Still indexed when it can't be read, because its speech may
+                                    // be; version 0 makes later scans try its text again.
+                                    ocrVersion = if (result.textWasRead) OCR_VERSION else 0
                                 )
                             )
                         }
@@ -287,6 +297,58 @@ class ImageRepository(
         }
 
         _scanProgress.value = ScanProgress(totalVideos, totalVideos, 0)
+    }
+
+    /** Reads images again that were indexed by an older version of the text recognition. */
+    private suspend fun rereadImages() =
+        reread(dao.getOutdated(OCR_VERSION), scanSemaphore, "Improving image text") { image ->
+            ocrProcessor.extractTextFromUri(image.contentUri)?.let {
+                dao.updateText(image.mediaStoreId, image.dateModified, it, System.currentTimeMillis(), OCR_VERSION)
+            }
+        }
+
+    /** See [rereadImages]. */
+    private suspend fun rereadVideos() {
+        val processor = videoProcessor ?: return
+        val dao = videoDao ?: return
+        reread(dao.getOutdated(OCR_VERSION), videoScanSemaphore, "Improving video text") { video ->
+            processor.process(video.contentUri, video.mediaStoreId)?.takeIf { it.textWasRead }?.let {
+                dao.updateText(
+                    video.mediaStoreId, video.dateModified, it.concatenatedText, it.framesJson,
+                    System.currentTimeMillis(), OCR_VERSION
+                )
+            }
+        }
+    }
+
+    /** What's done is stored right away, so a stopped pass continues where it was. Pauses while the phone is hot. */
+    private suspend fun reread(
+        items: List<OutdatedItem>,
+        semaphore: Semaphore,
+        label: String,
+        read: suspend (OutdatedItem) -> Unit
+    ) {
+        if (items.isEmpty()) return
+        val processed = AtomicInteger(0)
+        val startTime = System.currentTimeMillis()
+        _scanProgress.value = ScanProgress(0, items.size, label = label)
+        coroutineScope {
+            for (item in items) {
+                launch {
+                    semaphore.withPermit {
+                        while (speechEngine?.isOverheating() == true) {
+                            _scanProgress.update { it.copy(label = "Phone is hot, pausing") }
+                            delay(15_000)
+                        }
+                        read(item)
+                        val count = processed.incrementAndGet()
+                        val elapsedMs = System.currentTimeMillis() - startTime
+                        val eta = if (count >= 3) (elapsedMs.toDouble() / count * (items.size - count) / 1000).toLong() else null
+                        _scanProgress.value = ScanProgress(count, items.size, eta, label)
+                    }
+                }
+            }
+        }
     }
 
     /**

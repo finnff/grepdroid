@@ -14,7 +14,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         ScannedVideo::class,
         ScannedVideoFts::class
     ],
-    version = 4,
+    version = 5,
     exportSchema = false
 )
 abstract class GrepdroidDatabase : RoomDatabase() {
@@ -99,7 +99,15 @@ abstract class GrepdroidDatabase : RoomDatabase() {
             }
         }
 
-        internal val MIGRATIONS = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+        /** Everything indexed so far gets version 0, so it's read again; see [OCR_VERSION]. */
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `scanned_images` ADD COLUMN `ocrVersion` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `scanned_videos` ADD COLUMN `ocrVersion` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        internal val MIGRATIONS = arrayOf(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
 
         fun getInstance(context: Context): GrepdroidDatabase {
             return INSTANCE ?: synchronized(this) {
