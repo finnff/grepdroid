@@ -5,6 +5,7 @@ import android.graphics.ImageFormat
 import android.media.Image
 import android.media.ImageReader
 import android.media.MediaCodec
+import android.media.MediaCodecInfo.CodecCapabilities
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
@@ -63,6 +64,8 @@ internal object VideoFrames {
             format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
             // The caller gets the rotation; the frames themselves stay as they're stored.
             format.setInteger(MediaFormat.KEY_ROTATION, 0)
+            // Otherwise some phones hand out frames compressed in a format of their own.
+            format.setInteger(MediaFormat.KEY_COLOR_FORMAT, CodecCapabilities.COLOR_FormatYUV420Flexible)
 
             // Decoding to a surface keeps frames in graphics memory, so only the few that are
             // read get copied out.
@@ -103,6 +106,8 @@ internal object VideoFrames {
                     continue
                 }
                 val wanted = info.size > 0 && info.presentationTimeUs >= nextUs
+                // Asking for the pixels of such a compressed frame crashes the whole app.
+                if (wanted && !isReadable(decoder.getOutputFormat(o))) throw IOException("Unreadable frame format")
                 decoder.releaseOutputBuffer(o, wanted)
                 if (wanted) {
                     if (!arrived.tryAcquire(STALL_MS, TimeUnit.MILLISECONDS)) throw IOException("Video frame didn't arrive")
@@ -125,4 +130,7 @@ internal object VideoFrames {
             extractor.release()
         }
     }
+
+    private fun isReadable(output: MediaFormat) = output.containsKey(MediaFormat.KEY_COLOR_FORMAT) &&
+        output.getInteger(MediaFormat.KEY_COLOR_FORMAT) != CodecCapabilities.COLOR_FormatSurface
 }
